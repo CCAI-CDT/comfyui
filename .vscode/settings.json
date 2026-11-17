@@ -1,6 +1,11 @@
 {
 	"cSpell.words": [
+		"ckpt",
+		"denoise",
+		"emaonly",
+		"safetensors",
 		"sdxlturbo",
+		"surrogatepass",
 		"venv"
 	]
 }

@@ -3,7 +3,7 @@
 
 class ComfyUI {
 
-    static DEFAULT_SERVER_ADDRESS = "localhost:8000";  // "localhost:8000" "localhost:8188" 
+    static DEFAULT_SERVER_ADDRESS = "localhost:8188";  // "localhost:8000" "localhost:8188" 
     static DEFAULT_PROMPT_FILE = "default.json";
 
     constructor(serverAddress, promptData, paths = null) {
@@ -13,13 +13,14 @@ class ComfyUI {
     }
 
     // Browser uses fetch API, otherwise use filesystem
-    static async fetchFile(filename, text = true) {
+    static async fetchFile(filename, text = true, optional = false) {
         let result = null;
         if (filename) {
             if (typeof document !== "undefined") {
                 try {
                     const response = await fetch(filename);
                     if (!response.ok) {
+                        if (optional && response.status === 404) return null;
                         console.error(`Failed to fetch file '${filename}': ${response.status} ${response.statusText}`);
                         return null;
                     }
@@ -44,6 +45,7 @@ class ComfyUI {
                         }
                     }
                 } catch (err) {
+                    if (optional && err.code === 'ENOENT') return null;
                     console.error(`Error reading file '${filename}':`, err);
                     return null;
                 }
@@ -53,21 +55,181 @@ class ComfyUI {
     }
 
     static async fetchPromptFile(promptFilename, promptPathsFile = true) {
-        // Automatically determine paths filename
-        if (promptPathsFile === true) {
+        // Automatically determine paths filename (optional: it may not exist if inputs specify their own JSONPath)
+        const pathsOptional = (promptPathsFile === true);
+        if (pathsOptional) {
             promptPathsFile = promptFilename.replace(/\.[^/.]+$/, "") + ".paths.json";
         }
 
         const rawPromptData = await ComfyUI.fetchFile(promptFilename);
-        let rawPaths = await ComfyUI.fetchFile(promptPathsFile);
-
-        const promptData = rawPromptData ? JSON.parse(rawPromptData) : null;
-        const paths = rawPaths ? JSON.parse(rawPaths) : null;
+        let rawPaths = await ComfyUI.fetchFile(promptPathsFile, true, pathsOptional);
 
         return {
-            promptData: promptData,
-            paths: paths,
+            ...ComfyUI.parsePromptContents(rawPromptData, rawPaths),
+            promptContents: rawPromptData,
+            pathsContents: rawPaths,
         }
+    }
+
+    // Parse prompt (and optional paths) file contents: JSON text, or already-parsed objects.
+    // Empty or missing contents result in null.
+    static parsePromptContents(promptContents, pathsContents = null) {
+        const parse = (contents, what) => {
+            if (contents === null || contents === undefined) return null;
+            if (typeof contents !== 'string') return contents;
+            if (contents.trim() === '') return null;
+            try {
+                return JSON.parse(contents);
+            } catch (err) {
+                throw new SyntaxError(`Invalid ${what} JSON: ${err.message}`);
+            }
+        };
+        return {
+            promptData: parse(promptContents, 'prompt'),
+            paths: parse(pathsContents, 'paths'),
+        };
+    }
+
+    // Support single-element access subset of JSONPath
+    static parseJsonPath(path) {
+        if (typeof path !== 'string') {
+            throw new TypeError(`JSONPath must be a string, not ${typeof path}`);
+        }
+        const original = path;
+        const error = (message, pos) => new SyntaxError(`Invalid JSONPath '${original}' at position ${pos}: ${message}`);
+        const isNameChar = (c) => /[A-Za-z0-9_]/.test(c) || c.charCodeAt(0) >= 0x80;
+        const isDigit = (c) => c >= '0' && c <= '9';
+        const isSpace = (c) => c === ' ' || c === '\t' || c === '\n' || c === '\r';
+        const escapes = { '"': '"', "'": "'", '\\': '\\', '/': '/', 'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t' };
+        // Normalize the optional root
+        let offset = 0;
+        if (!path.startsWith('$')) {
+            if (path.startsWith('[') || path.startsWith('.')) {
+                path = '$' + path;
+                offset = -1;
+            } else {
+                path = '$.' + path;
+                offset = -2;
+            }
+        }
+        const segments = [];
+        const n = path.length;
+        let i = 1;
+        while (i < n) {
+            let c = path[i];
+            if (c === '.') {
+                i++;
+                if (path[i] === '.') throw error("recursive descent '..' is not supported", i - 1 + offset);
+                if (path[i] === '*') throw error("wildcard '*' is not supported", i + offset);
+                const start = i;
+                while (i < n && isNameChar(path[i])) i++;
+                if (i === start) throw error("expected a member name after '.'", i + offset);
+                segments.push(path.slice(start, i));
+            } else if (c === '[') {
+                i++;
+                while (i < n && isSpace(path[i])) i++;
+                if (i >= n) throw error("unterminated '['", i + offset);
+                c = path[i];
+                if (c === '*') throw error("wildcard '*' is not supported", i + offset);
+                if (c === '?') throw error("filter expressions '[?(...)]' are not supported", i + offset);
+                if (c === '(') throw error("script expressions '[(...)]' are not supported", i + offset);
+                if (c === ':') throw error("slices '[start:end]' are not supported", i + offset);
+                if (c === "'" || c === '"') {
+                    const quote = c;
+                    i++;
+                    let name = '';
+                    while (true) {
+                        if (i >= n) throw error("unterminated string", i + offset);
+                        c = path[i];
+                        if (c === quote) {
+                            i++;
+                            break;
+                        }
+                        if (c === '\\') {
+                            i++;
+                            if (i >= n) throw error("unterminated escape sequence", i + offset);
+                            const e = path[i];
+                            if (Object.hasOwn(escapes, e)) {
+                                name += escapes[e];
+                                i++;
+                            } else if (e === 'u') {
+                                const hex = path.slice(i + 1, i + 5);
+                                if (!/^[0-9a-fA-F]{4}$/.test(hex)) throw error("invalid \\u escape sequence", i + offset);
+                                name += String.fromCharCode(parseInt(hex, 16));
+                                i += 5;
+                            } else {
+                                throw error(`invalid escape sequence '\\${e}'`, i + offset);
+                            }
+                        } else {
+                            name += c;
+                            i++;
+                        }
+                    }
+                    segments.push(name);
+                } else if (c === '-' || isDigit(c)) {
+                    const start = i;
+                    if (c === '-') i++;
+                    while (i < n && isDigit(path[i])) i++;
+                    const digits = path.slice(start, i);
+                    if (digits === '' || digits === '-') throw error("expected an array index", i + offset);
+                    segments.push(parseInt(digits, 10));
+                } else {
+                    throw error(`unexpected character '${c}' in '[...]'`, i + offset);
+                }
+                while (i < n && isSpace(path[i])) i++;
+                if (i >= n) throw error("unterminated '['", i + offset);
+                c = path[i];
+                if (c === ':') throw error("slices '[start:end]' are not supported", i + offset);
+                if (c === ',') throw error("multiple elements '[a,b,...]' are not supported", i + offset);
+                if (c !== ']') throw error(`expected ']' but found '${c}'`, i + offset);
+                i++;
+            } else {
+                throw error(`unexpected character '${c}'`, i + offset);
+            }
+        }
+        return segments;
+    }
+
+    // Validate a single step, returning the normalized key/index for the container
+    static #jsonPathStep(d, segment, path, create = false) {
+        if (typeof segment === 'number') {
+            if (!Array.isArray(d)) {
+                throw new TypeError(`JSONPath '${path}': index [${segment}] used on a non-array (${d === null ? 'null' : typeof d})`);
+            }
+            if (segment < -d.length || segment >= d.length) {
+                throw new RangeError(`JSONPath '${path}': index [${segment}] out of range (length ${d.length})`);
+            }
+            return segment < 0 ? d.length + segment : segment;
+        }
+        if (d === null || typeof d !== 'object' || Array.isArray(d)) {
+            throw new TypeError(`JSONPath '${path}': member '${segment}' used on a non-object (${d === null ? 'null' : Array.isArray(d) ? 'array' : typeof d})`);
+        }
+        if (!create && !Object.hasOwn(d, segment)) {
+            throw new Error(`JSONPath '${path}': member '${segment}' not found`);
+        }
+        return segment;
+    }
+
+    // Return the value at the JSONPath in data
+    static getJsonPath(data, path) {
+        let d = data;
+        for (const segment of ComfyUI.parseJsonPath(path)) {
+            d = d[ComfyUI.#jsonPathStep(d, segment, path)];
+        }
+        return d;
+    }
+
+    // Set the value at the JSONPath in data (a final object member is created if it does not exist)
+    static setJsonPath(data, path, value) {
+        const segments = ComfyUI.parseJsonPath(path);
+        if (segments.length === 0) {
+            throw new Error(`JSONPath '${path}': cannot set the root element`);
+        }
+        let d = data;
+        for (const segment of segments.slice(0, -1)) {
+            d = d[ComfyUI.#jsonPathStep(d, segment, path)];
+        }
+        d[ComfyUI.#jsonPathStep(d, segments[segments.length - 1], path, true)] = value;
     }
 
     completePrompt(inputs, queryValues) {
@@ -82,7 +244,14 @@ class ComfyUI {
         // Set specified inputs
         if (inputs !== undefined && inputs !== null) {
             for (const key in inputs) {
-                if (this.paths === undefined || this.paths === null || !(key in this.paths)) {
+                // Keys beginning with '$' are used as a JSONPath directly, otherwise look up in the paths
+                let path = null;
+                if (key.startsWith('$')) {
+                    path = key;
+                } else if (this.paths !== undefined && this.paths !== null && Object.hasOwn(this.paths, key)) {
+                    path = this.paths[key];
+                }
+                if (path === null) {
                     // Locate the first matching key, depth-first search
                     function findKey(obj, filter) {
                         if (obj != null && typeof obj === 'object') {
@@ -113,15 +282,10 @@ class ComfyUI {
                         throw new Error(`Path for input '${key}' was not specified, and a search did not find a matching key in the prompt data.`);
                     }
                 } else {
-                    const keys = this.paths[key].split('.');
-                    let d = data;
-                    for (let i = 0; i < keys.length - 1; i++) {
-                        d = d[keys[i]];
-                    }
                     if (queryValues) {
-                        inputs[key] = d[keys[keys.length - 1]];
+                        inputs[key] = ComfyUI.getJsonPath(data, path);
                     } else {
-                        d[keys[keys.length - 1]] = inputs[key];
+                        ComfyUI.setJsonPath(data, path, inputs[key]);
                     }
                 }
             }
@@ -154,7 +318,7 @@ class ComfyUI {
         return imageFiles;
     }
 
-    async generateImage(data) {
+    async generateImage(data, verbose = false) {
         const serverAddress = this.serverAddress;
         let ws = null;
         try {
@@ -163,7 +327,9 @@ class ComfyUI {
 
             // WebSocket URL
             const websocketUrl = `ws://${serverAddress}/ws?clientId=${clientId}`;
-
+            if (verbose) {
+                console.error("CONNECTING:", websocketUrl);
+            }
             ws = new WebSocket(websocketUrl);
             await new Promise((resolve, reject) => {
                 ws.onopen = () => resolve();
@@ -171,14 +337,21 @@ class ComfyUI {
             });
 
             // Queue prompt
-            const p = { "prompt": data, "client_id": clientId };
-            const response = await fetch(`http://${serverAddress}/prompt`, {
+            const promptUrl = `http://${serverAddress}/prompt`;
+            const promptData = { "prompt": data, "client_id": clientId };
+            if (verbose) {
+                console.error("PROMPTING:", promptUrl, promptData);
+            }
+            const response = await fetch(promptUrl, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(p)
+                body: JSON.stringify(promptData)
             });
             const queuedPrompt = await response.json();
             const promptId = queuedPrompt['prompt_id'];
+            if (verbose) {
+                console.error("PROMPT-ID:", promptId);
+            }
             
             // Monitor Execution Status
             while (true) {
@@ -197,6 +370,13 @@ class ComfyUI {
                     // Binary data (preview images)
                     continue;
                 }
+            }
+            if (verbose) {
+                console.error("EXECUTION-COMPLETE:", promptId);
+            }
+
+            if (verbose) {
+                console.error("GET HISTORY & IMAGES...");
             }
 
             // Get history
@@ -238,6 +418,10 @@ class ComfyUI {
                 }
             }
 
+            if (verbose) {
+                console.error("...FINISHED");
+            }
+
             return imageResults;
 
         } catch (err) {
@@ -255,26 +439,63 @@ class ComfyUI {
 }
 
 
-// If run as a script
-if (import.meta.main) {
-    (async () => {
-        const promptText = process.argv.length > 2 ? process.argv[2] : null;
-        console.error("PROMPT:", promptText);
+async function main() {
+    try {
+        let verbose = false;
+        let promptFile = ComfyUI.DEFAULT_PROMPT_FILE;
+        let promptText = null;
+        
+        // Iterate through process.args
+        for (let i = 1; i < process.argv.length; i++) {
+            const arg = process.argv[i];
+            if (arg === '-v' || arg === '--verbose') {
+                verbose = true;
+            } else if (arg === '-f' || arg === '--file') {
+                i++;
+                if (i < process.argv.length) {
+                    promptFile = process.argv[i];
+                } else {
+                    throw new Error("Missing argument for --file");
+                }
+            } else if (arg == '--') {
+                promptText = process.argv.slice(i + 1).join(' ');
+                break;
+            } else if (arg.startsWith('-')) {
+                throw new Error(`Unknown option: ${arg}`);
+            } else {
+                // Build the prompt text
+                if (promptText === null) {
+                    promptText = arg;
+                } else {
+                    promptText += ' ' + arg;
+                }
+            }
+        }
+
+        if (verbose) console.error("PROMPT:", promptText);
         const inputs = {
             'text': promptText,
             'seed': Math.floor(Math.random() * 2**32),
         };
-        const { promptData, paths } = await ComfyUI.fetchPromptFile(ComfyUI.DEFAULT_PROMPT_FILE, true);
-        const comfy = new ComfyUI(ComfyUI.DEFAULT_SERVER_ADDRESS, promptData, paths);
+        const { promptData, paths } = await ComfyUI.fetchPromptFile(promptFile, true);
+        const serverAddress = ComfyUI.DEFAULT_SERVER_ADDRESS;
+        const comfy = new ComfyUI(serverAddress, promptData, paths);
         const data = comfy.completePrompt(inputs);
-        const imageResults = await comfy.generateImage(data);
+        if (verbose) console.error("GENERATING...", data);
+        const imageResults = await comfy.generateImage(data, verbose);
+        if (verbose) console.error("SAVING...", imageResults);
         const imageFiles = await comfy.saveImages(imageResults);
-        console.error("IMAGES:", imageFiles);
+        if (verbose) console.error("IMAGES:", imageFiles);
         for (const imageFile of imageFiles) {
             console.log(JSON.stringify(imageFile));
         }
-    })();
+    } catch (err) {
+        console.error("ERROR: Problem! ", err);
+        if (err.stack) {
+            console.error(err.stack);
+        }
+    }
 }
 
-// Hack to export only if imported as a module (top-level await a regexp divided, otherwise an undefined variable divided followed by a comment)
-if(0)typeof await/0//0; export default ComfyUI;
+// Hack to work as a module or standard JS file (top-level await a regexp divided, otherwise an undefined variable divided followed by a comment)
+if(0)typeof await/0//0; export default ComfyUI; if (import.meta.main) { await main(); }

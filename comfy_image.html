@@ -6,6 +6,7 @@
 <title>Comfy Image Generator</title>
 <link rel="shortcut icon" href="data:">
 <!-- <script type="module" src="./comfy_image.mjs"></script> -->
+<script src="./comfy_image.mjs"></script>
 <style>
 html {
 	font-family: sans-serif;
@@ -36,6 +37,51 @@ input[type="text"] {
 	border: 1px solid #ccc;
 	border-radius: 5px;
 	padding: 0.5em;
+}
+fieldset:disabled {
+	opacity: 0.5;
+}
+fieldset:disabled button {
+	cursor: not-allowed;
+}
+fieldset.workflow {
+	grid-template-columns: auto 1fr;
+}
+fieldset.workflow > .full-row {
+	grid-column: 1 / -1;
+}
+fieldset.workflow details > div {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 10px;
+	margin-top: 10px;
+}
+fieldset.workflow details label {
+	display: block;
+	padding: 0 0 0.3em 0;
+}
+fieldset.workflow details button {
+	grid-column: 1 / -1;
+	justify-self: end;
+}
+fieldset.workflow summary {
+	cursor: pointer;
+}
+select, textarea {
+	border: 1px solid #ccc;
+	border-radius: 5px;
+	padding: 0.5em;
+}
+textarea {
+	box-sizing: border-box;
+	width: 100%;
+	height: 16em;
+	font-family: monospace;
+	font-size: small;
+	resize: vertical;
+}
+[hidden] {
+	display: none !important;
 }
 button {
 	border: none;
@@ -95,10 +141,10 @@ button {
 	100% { background-position: 200% 0; }
 }
 @media (prefers-color-scheme: dark) {
-	html, input {
+	html, input, select, textarea {
 		background: #333;
 	}
-	html, input, legend {
+	html, input, select, textarea, legend {
 		color: #ccc;
 	}
 }
@@ -108,12 +154,44 @@ button {
 <h1>Image Generator</h1>
 <p>Generate images using ComfyUI.</p>
 <div id="image-generator">
+	<fieldset class="workflow">
+		<legend>Workflow</legend>
+
+		<label for="workflow-select">Workflow:</label>
+		<select id="workflow-select" autofocus>
+			<option value="" selected disabled>---choose---</option>
+			<option value="default.json">default.json</option>
+			<option value="sdxlturbo_example.json">sdxlturbo_example.json</option>
+			<option value="browse">Browse...</option>
+			<option value="custom" hidden>(custom)</option>
+		</select>
+
+		<label for="browse-prompt-file" class="browse-row" hidden>Prompt file:</label>
+		<input type="file" id="browse-prompt-file" class="browse-row" accept=".json,application/json" multiple hidden title="Select a prompt file (optionally also select its .paths.json file)">
+		<label for="browse-paths-file" class="browse-row" hidden>Paths file:</label>
+		<input type="file" id="browse-paths-file" class="browse-row" accept=".json,application/json" hidden title="(Optional) Select a paths file">
+
+		<details id="contents-details" class="full-row">
+			<summary>Prompt and paths file contents</summary>
+			<div>
+				<div>
+					<label for="prompt-contents">Prompt file contents (API format JSON):</label>
+					<textarea id="prompt-contents" spellcheck="false"></textarea>
+				</div>
+				<div>
+					<label for="paths-contents">Paths file contents (optional JSON):</label>
+					<textarea id="paths-contents" spellcheck="false"></textarea>
+				</div>
+				<button type="button" id="apply-contents">Use these contents</button>
+			</div>
+		</details>
+	</fieldset>
 	<form id="prompt-form">
-		<fieldset>
+		<fieldset id="generation-fieldset" disabled>
 			<legend>Image Generation</legend>
 
 			<label for="prompt">Prompt:</label>
-			<input type="text" id="prompt" placeholder="rainbow, painting" autofocus>
+			<input type="text" id="prompt" placeholder="rainbow, painting">
 			<label><input type="checkbox" id="randomize-seed">Randomize</label>
 			<button type="submit">Generate</button>
 		</fieldset>
@@ -129,11 +207,15 @@ button {
 	</div>
 </div>
 <script type="module">
-import {default as ComfyUI} from './comfy_image.mjs';
+//import {default as ComfyUI} from './comfy_image.mjs';
 
-const PROMPT_FILE = "sdxlturbo_example.json"; // ComfyUI.DEFAULT_PROMPT_FILE;
+const DEFAULT_PROMPT_FILE = null; // null to choose; "sdxlturbo_example.json"; // ComfyUI.DEFAULT_PROMPT_FILE;
 const SERVER_ADDRESS = ComfyUI.DEFAULT_SERVER_ADDRESS;
 const IMAGE_SIZE = false; // false; // 512; // 1024;
+
+// Currently-loaded workflow
+let comfy = null;
+let modelName = null;
 
 function update_status(message) {
 	console.log('STATUS: ' + message);
@@ -141,24 +223,131 @@ function update_status(message) {
 	statusElement.textContent = message;
 }
 
-async function started() {
-	const modelName = PROMPT_FILE.split('.')[0];
-	update_status('Starting... ' + modelName);
-	const { promptData, paths } = await ComfyUI.fetchPromptFile(PROMPT_FILE, true);
-	const comfy = new ComfyUI(SERVER_ADDRESS, promptData, paths);
+// Pretty-print JSON contents for display (left as-is if not valid JSON)
+function formatContents(contents) {
+	if (!contents) return '';
+	try {
+		return JSON.stringify(JSON.parse(contents), null, 4);
+	} catch {
+		return contents;
+	}
+}
+
+// Load a workflow from prompt (and optional paths) file contents
+function loadWorkflow(name, promptContents, pathsContents, updateContents = true) {
+	const { promptData, paths } = ComfyUI.parsePromptContents(promptContents, pathsContents);
+	if (!promptData) {
+		throw new Error('No prompt data.');
+	}
+	comfy = new ComfyUI(SERVER_ADDRESS, promptData, paths);
+	modelName = name;
+	document.getElementById('generation-fieldset').disabled = false;
+
+	if (updateContents) {
+		document.getElementById('prompt-contents').value = formatContents(promptContents);
+		document.getElementById('paths-contents').value = formatContents(pathsContents);
+	}
+
 	// Try to populate the placeholder with the prompt's default value
+	const promptElement = document.getElementById('prompt');
+	promptElement.placeholder = '';
 	try {
 		const queryPrompt = { text: null };
-		comfy.completePrompt(queryPrompt, true)
+		comfy.completePrompt(queryPrompt, true);
 		if (queryPrompt.text) {
-			document.getElementById('prompt').placeholder = queryPrompt.text;
+			promptElement.placeholder = queryPrompt.text;
 		}
+		update_status('Ready (' + modelName + ').');
 	} catch (error) {
-		update_status('Warning: Could not get default prompt value: ' + error);
+		update_status('Ready (' + modelName + '). Warning: Could not get default prompt value: ' + error);
 	}
+}
+
+// Load one of the predefined workflows (fetched from the server, with its optional .paths.json)
+async function loadPredefined(promptFile) {
+	const name = promptFile.replace(/\.[^/.]+$/, '');
+	update_status('Loading... ' + name);
+	try {
+		const { promptContents, pathsContents } = await ComfyUI.fetchPromptFile(promptFile, true);
+		if (!promptContents) {
+			throw new Error(`Could not fetch '${promptFile}'.`);
+		}
+		loadWorkflow(name, promptContents, pathsContents);
+	} catch (error) {
+		update_status('Error loading workflow: ' + error.message);
+	}
+}
+
+// Load the workflow from the browsed file(s)
+async function loadBrowsed() {
+	const promptFiles = [...document.getElementById('browse-prompt-file').files];
+	const pathsFiles = [...document.getElementById('browse-paths-file').files];
+	// Allow the paths file to be multi-selected alongside the prompt file
+	const isPaths = (file) => file.name.toLowerCase().endsWith('.paths.json');
+	const promptFile = promptFiles.find((file) => !isPaths(file));
+	const pathsFile = pathsFiles[0] || promptFiles.find(isPaths);
+	if (!promptFile) {
+		update_status('Select a prompt file.');
+		return;
+	}
+	const name = promptFile.name.replace(/\.[^/.]+$/, '');
+	update_status('Loading... ' + name);
+	try {
+		const promptContents = await promptFile.text();
+		const pathsContents = pathsFile ? await pathsFile.text() : null;
+		loadWorkflow(name, promptContents, pathsContents);
+	} catch (error) {
+		update_status('Error loading workflow: ' + error.message);
+	}
+}
+
+// Load the workflow from the contents text areas
+function loadContents() {
+	try {
+		loadWorkflow('custom', document.getElementById('prompt-contents').value, document.getElementById('paths-contents').value, false);
+		const selectElement = document.getElementById('workflow-select');
+		selectElement.value = 'custom';
+		showBrowse(false);
+	} catch (error) {
+		update_status('Error using contents: ' + error.message);
+	}
+}
+
+function showBrowse(show) {
+	for (const element of document.querySelectorAll('.browse-row')) {
+		element.hidden = !show;
+	}
+}
+
+async function workflowSelected() {
+	const value = document.getElementById('workflow-select').value;
+	showBrowse(value === 'browse');
+	if (value === 'browse') {
+		if (document.getElementById('browse-prompt-file').files.length > 0) {
+			await loadBrowsed();
+		} else {
+			document.getElementById('browse-prompt-file').click();
+		}
+	} else if (value === 'custom') {
+		loadContents();
+	} else {
+		await loadPredefined(value);
+	}
+}
+
+async function started() {
+	const selectElement = document.getElementById('workflow-select');
+	selectElement.addEventListener('change', workflowSelected);
+	document.getElementById('browse-prompt-file').addEventListener('change', loadBrowsed);
+	document.getElementById('browse-paths-file').addEventListener('change', loadBrowsed);
+	document.getElementById('apply-contents').addEventListener('click', loadContents);
 
 	document.getElementById('prompt-form').addEventListener('submit', async (event) => {
 		event.preventDefault();
+		if (!comfy) {
+			update_status('Not ready (no workflow loaded).');
+			return;
+		}
 		document.querySelector('.image').classList.add('generating');
 		try {
 			const promptElement = document.getElementById('prompt');
@@ -178,12 +367,13 @@ async function started() {
 				inputs.height = IMAGE_SIZE.length > 1 ? IMAGE_SIZE[1] : IMAGE_SIZE;
 			}
 			// console.log('INPUTS:', inputs);
+			const generatingName = modelName;
 			const data = comfy.completePrompt(inputs);
 			// console.log('DATA:', data);
 			const timeStart = performance.now();
 			const imageResults = await comfy.generateImage(data);
 			const duration = (performance.now() - timeStart) / 1000;
-			update_status(`Generated with ${modelName}: ${imageResults.length} image(s) in ${duration.toFixed(3)} seconds.`);
+			update_status(`Generated with ${generatingName}: ${imageResults.length} image(s) in ${duration.toFixed(3)} seconds.`);
 			const imageData = imageResults.length > 0 ? imageResults[0].data : null;
 			// console.log('IMG-DATA:', imageData);
 			const blob = imageData ? new Blob([new Uint8Array(imageData)], { type: 'image/png' }) : null;
@@ -197,7 +387,13 @@ async function started() {
 			document.querySelector('.image').classList.remove('generating');
 		}
 	});
-	update_status('Ready (' + modelName + ').');
+
+	if (DEFAULT_PROMPT_FILE) {
+		selectElement.value = DEFAULT_PROMPT_FILE;
+		await loadPredefined(DEFAULT_PROMPT_FILE);
+	} else {
+		update_status('Choose a workflow.');
+	}
 }
 
 document.addEventListener('DOMContentLoaded', started);
