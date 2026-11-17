@@ -2,7 +2,9 @@
 	"cSpell.words": [
 		"ckpt",
 		"denoise",
+		"dpmpp",
 		"emaonly",
+		"lowres",
 		"safetensors",
 		"sdxlturbo",
 		"surrogatepass",

@@ -33,10 +33,27 @@ legend {
 label {
 	padding-top: 0.6em;
 }
-input[type="text"] {
+input[type="text"], input[type="number"] {
 	border: 1px solid #ccc;
 	border-radius: 5px;
 	padding: 0.5em;
+}
+fieldset > .wide {
+	grid-column: 2 / -1;
+}
+fieldset > .span-2 {
+	grid-column: span 2;
+}
+#input-image-preview {
+	display: block;
+	max-width: 256px;
+	max-height: 256px;
+	border: 1px solid #ccc;
+	border-radius: 5px;
+}
+button:disabled {
+	opacity: 0.5;
+	cursor: not-allowed;
 }
 fieldset:disabled {
 	opacity: 0.5;
@@ -162,6 +179,7 @@ button {
 			<option value="" selected disabled>---choose---</option>
 			<option value="default.json">default.json</option>
 			<option value="sdxlturbo_example.json">sdxlturbo_example.json</option>
+			<option value="image-to-image.json">image-to-image.json</option>
 			<option value="browse">Browse...</option>
 			<option value="custom" hidden>(custom)</option>
 		</select>
@@ -189,6 +207,17 @@ button {
 	<form id="prompt-form">
 		<fieldset id="generation-fieldset" disabled>
 			<legend>Image Generation</legend>
+
+			<label for="input-image" class="image-row" hidden>Image:</label>
+			<input type="file" id="input-image" class="image-row span-2" accept="image/*" hidden title="Input image">
+			<button type="button" id="clear-input-image" class="image-row" hidden disabled title="Clear the input image">Clear</button>
+			<div id="input-image-preview-container" class="wide" hidden>
+				<img id="input-image-preview" alt="Input image preview">
+			</div>
+
+			<label for="denoise" class="denoise-row" hidden>Denoise:</label>
+			<input type="number" id="denoise" class="denoise-row" min="0" max="1" step="0.01" placeholder="(default)" hidden title="Denoise strength (0-1). Leave blank to use the workflow's value.">
+			<span class="denoise-row span-2" hidden></span>
 
 			<label for="prompt">Prompt:</label>
 			<input type="text" id="prompt" placeholder="rainbow, painting">
@@ -246,6 +275,30 @@ function loadWorkflow(name, promptContents, pathsContents, updateContents = true
 	if (updateContents) {
 		document.getElementById('prompt-contents').value = formatContents(promptContents);
 		document.getElementById('paths-contents').value = formatContents(pathsContents);
+	}
+
+	// Only show the input image row if the workflow has an image input
+	let hasImage = false;
+	try {
+		comfy.completePrompt({ image: null }, true);
+		hasImage = true;
+	} catch {}
+	for (const element of document.querySelectorAll('.image-row')) {
+		element.hidden = !hasImage;
+	}
+	updateInputImagePreview();
+
+	// Only show the denoise row if the workflow has a denoise value (shown as the placeholder)
+	const denoiseElement = document.getElementById('denoise');
+	let hasDenoise = false;
+	try {
+		const queryDenoise = { denoise: null };
+		comfy.completePrompt(queryDenoise, true);
+		hasDenoise = typeof queryDenoise.denoise === 'number';
+		denoiseElement.placeholder = hasDenoise ? String(queryDenoise.denoise) : '(default)';
+	} catch {}
+	for (const element of document.querySelectorAll('.denoise-row')) {
+		element.hidden = !hasDenoise;
 	}
 
 	// Try to populate the placeholder with the prompt's default value
@@ -313,6 +366,32 @@ function loadContents() {
 	}
 }
 
+// Show a preview of the selected input image (if any, and if the workflow uses one)
+let inputImagePreviewUrl = null;
+function updateInputImagePreview() {
+	const imageElement = document.getElementById('input-image');
+	const containerElement = document.getElementById('input-image-preview-container');
+	const previewElement = document.getElementById('input-image-preview');
+	const file = imageElement.files.length > 0 ? imageElement.files[0] : null;
+	if (inputImagePreviewUrl) {
+		URL.revokeObjectURL(inputImagePreviewUrl);
+		inputImagePreviewUrl = null;
+	}
+	if (file) {
+		inputImagePreviewUrl = URL.createObjectURL(file);
+		previewElement.src = inputImagePreviewUrl;
+	} else {
+		previewElement.removeAttribute('src');
+	}
+	containerElement.hidden = !file || imageElement.hidden;
+	document.getElementById('clear-input-image').disabled = !file;
+}
+
+function clearInputImage() {
+	document.getElementById('input-image').value = '';
+	updateInputImagePreview();
+}
+
 function showBrowse(show) {
 	for (const element of document.querySelectorAll('.browse-row')) {
 		element.hidden = !show;
@@ -341,6 +420,9 @@ async function started() {
 	document.getElementById('browse-prompt-file').addEventListener('change', loadBrowsed);
 	document.getElementById('browse-paths-file').addEventListener('change', loadBrowsed);
 	document.getElementById('apply-contents').addEventListener('click', loadContents);
+	document.getElementById('input-image').addEventListener('change', updateInputImagePreview);
+	document.getElementById('clear-input-image').addEventListener('click', clearInputImage);
+	updateInputImagePreview();
 
 	document.getElementById('prompt-form').addEventListener('submit', async (event) => {
 		event.preventDefault();
@@ -359,8 +441,20 @@ async function started() {
 			if (prompt) {
 				inputs.text = prompt;
 			}
+			const denoiseElement = document.getElementById('denoise');
+			if (!denoiseElement.hidden && denoiseElement.value !== '') {
+				const denoise = parseFloat(denoiseElement.value);
+				if (isNaN(denoise)) {
+					throw new Error('Invalid denoise value: ' + denoiseElement.value);
+				}
+				inputs.denoise = denoise;
+			}
 			if (document.getElementById('randomize-seed').checked) {
 				inputs.seed = Math.floor(Math.random() * 4294967295);
+			}
+			const imageElement = document.getElementById('input-image');
+			if (!imageElement.hidden && imageElement.files.length > 0) {
+				inputs.image = imageElement.files[0];
 			}
 			if (IMAGE_SIZE) {
 				inputs.width = IMAGE_SIZE.length > 0 ? IMAGE_SIZE[0] : IMAGE_SIZE;
@@ -368,7 +462,7 @@ async function started() {
 			}
 			// console.log('INPUTS:', inputs);
 			const generatingName = modelName;
-			const data = comfy.completePrompt(inputs);
+			const data = comfy.completePrompt(await comfy.uploadImageInputs(inputs));
 			// console.log('DATA:', data);
 			const timeStart = performance.now();
 			const imageResults = await comfy.generateImage(data);

@@ -5,6 +5,7 @@ class ComfyUI {
 
     static DEFAULT_SERVER_ADDRESS = "localhost:8188";  // "localhost:8000" "localhost:8188" 
     static DEFAULT_PROMPT_FILE = "default.json";
+    static UPLOAD_SUBFOLDER = "comfy_image";  // Subfolder of the ComfyUI 'input' folder that input images are uploaded to
 
     constructor(serverAddress, promptData, paths = null) {
         this.serverAddress = serverAddress || ComfyUI.DEFAULT_SERVER_ADDRESS;
@@ -41,7 +42,7 @@ class ComfyUI {
                     } else {
                         result = await fs.promises.readFile(filename, null);
                         if (result instanceof Buffer) {
-                            result = result.buffer.subarray(result.byteOffset, result.byteOffset + result.byteLength);
+                            result = result.buffer.slice(result.byteOffset, result.byteOffset + result.byteLength);
                         }
                     }
                 } catch (err) {
@@ -232,6 +233,77 @@ class ComfyUI {
         d[ComfyUI.#jsonPathStep(d, segments[segments.length - 1], path, true)] = value;
     }
 
+    // Whether an input value is image data to be uploaded (rather than, e.g., a string filename already on the server)
+    static isImageData(value) {
+        return value instanceof ArrayBuffer || ArrayBuffer.isView(value) || (typeof Blob !== 'undefined' && value instanceof Blob);
+    }
+
+    // Determine an image file extension from its data (defaults to '.png')
+    static #imageExtension(bytes) {
+        const ascii = (start, end) => String.fromCharCode(...bytes.subarray(start, end));
+        if (bytes[0] === 0x89 && ascii(1, 4) === 'PNG') return '.png';
+        if (bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) return '.jpg';
+        if (ascii(0, 6) === 'GIF87a' || ascii(0, 6) === 'GIF89a') return '.gif';
+        if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') return '.webp';
+        return '.png';
+    }
+
+    // Name by content hash (where available), so that re-uploading the same image overwrites the previous copy
+    static async #imageName(bytes) {
+        let name;
+        if (globalThis.crypto?.subtle) {
+            const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+            name = Array.from(digest.subarray(0, 8), (b) => b.toString(16).padStart(2, '0')).join('');
+        } else {
+            name = Date.now().toString(16) + '-' + Math.floor(Math.random() * 2**32).toString(16).padStart(8, '0');
+        }
+        return name + ComfyUI.#imageExtension(bytes);
+    }
+
+    // Upload image data (ArrayBuffer, typed array, Blob or File) to the ComfyUI 'input' folder, returning the name to use for a LoadImage node
+    async uploadImage(imageData, verbose = false) {
+        let bytes;
+        if (typeof Blob !== 'undefined' && imageData instanceof Blob) {
+            bytes = new Uint8Array(await imageData.arrayBuffer());
+        } else if (ArrayBuffer.isView(imageData)) {
+            bytes = new Uint8Array(imageData.buffer, imageData.byteOffset, imageData.byteLength);
+        } else {
+            bytes = new Uint8Array(imageData);
+        }
+        const filename = await ComfyUI.#imageName(bytes);
+        if (verbose) {
+            console.error("UPLOADING:", filename, bytes.byteLength, "bytes");
+        }
+        const form = new FormData();
+        form.append('image', new Blob([bytes]), filename);
+        form.append('type', 'input');
+        form.append('subfolder', ComfyUI.UPLOAD_SUBFOLDER);
+        form.append('overwrite', 'true');
+        const response = await fetch(`http://${this.serverAddress}/upload/image`, { method: 'POST', body: form });
+        if (!response.ok) {
+            throw new Error(`Image upload failed: ${response.status} ${response.statusText}`);
+        }
+        const result = await response.json();
+        const name = result.subfolder ? `${result.subfolder}/${result.name}` : result.name;
+        if (verbose) {
+            console.error("UPLOADED:", name);
+        }
+        return name;
+    }
+
+    // Return a copy of the inputs, with any image data values uploaded and replaced by the uploaded filename
+    async uploadImageInputs(inputs, verbose = false) {
+        if (inputs === null || typeof inputs !== 'object') return inputs;
+        const result = { ...inputs };
+        for (const key in result) {
+            if (ComfyUI.isImageData(result[key])) {
+                result[key] = await this.uploadImage(result[key], verbose);
+            }
+        }
+        return result;
+    }
+
+    // Image data inputs must first be uploaded with uploadImageInputs()
     completePrompt(inputs, queryValues) {
         // If inputs is a string, assume only the prompt is given
         if (typeof inputs === 'string') {
@@ -244,6 +316,9 @@ class ComfyUI {
         // Set specified inputs
         if (inputs !== undefined && inputs !== null) {
             for (const key in inputs) {
+                if (!queryValues && ComfyUI.isImageData(inputs[key])) {
+                    throw new Error(`Input '${key}' is image data: upload it first with uploadImageInputs()`);
+                }
                 // Keys beginning with '$' are used as a JSONPath directly, otherwise look up in the paths
                 let path = null;
                 if (key.startsWith('$')) {
@@ -444,9 +519,11 @@ async function main() {
         let verbose = false;
         let promptFile = ComfyUI.DEFAULT_PROMPT_FILE;
         let promptText = null;
-        
+        let imageFile = null;
+        let denoise = null;
+
         // Iterate through process.args
-        for (let i = 1; i < process.argv.length; i++) {
+        for (let i = 2; i < process.argv.length; i++) {
             const arg = process.argv[i];
             if (arg === '-v' || arg === '--verbose') {
                 verbose = true;
@@ -456,6 +533,21 @@ async function main() {
                     promptFile = process.argv[i];
                 } else {
                     throw new Error("Missing argument for --file");
+                }
+            } else if (arg === '-i' || arg === '--image') {
+                i++;
+                if (i < process.argv.length) {
+                    imageFile = process.argv[i];
+                } else {
+                    throw new Error("Missing argument for --image");
+                }
+            } else if (arg === '-d' || arg === '--denoise') {
+                i++;
+                if (i < process.argv.length) {
+                    denoise = parseFloat(process.argv[i]);
+                    if (isNaN(denoise)) throw new Error(`Invalid value for --denoise: ${process.argv[i]}`);
+                } else {
+                    throw new Error("Missing argument for --denoise");
                 }
             } else if (arg == '--') {
                 promptText = process.argv.slice(i + 1).join(' ');
@@ -473,13 +565,21 @@ async function main() {
         }
 
         if (verbose) console.error("PROMPT:", promptText);
-        const inputs = {
+        let inputs = {
             'text': promptText,
             'seed': Math.floor(Math.random() * 2**32),
         };
+        if (denoise !== null) {
+            inputs.denoise = denoise;
+        }
+        if (imageFile !== null) {
+            inputs.image = await ComfyUI.fetchFile(imageFile, false);
+            if (!inputs.image) throw new Error(`Could not read image file '${imageFile}'`);
+        }
         const { promptData, paths } = await ComfyUI.fetchPromptFile(promptFile, true);
         const serverAddress = ComfyUI.DEFAULT_SERVER_ADDRESS;
         const comfy = new ComfyUI(serverAddress, promptData, paths);
+        inputs = await comfy.uploadImageInputs(inputs, verbose);
         const data = comfy.completePrompt(inputs);
         if (verbose) console.error("GENERATING...", data);
         const imageResults = await comfy.generateImage(data, verbose);

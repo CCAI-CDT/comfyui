@@ -26,6 +26,7 @@ Usage:
 ```bash
 source .venv/bin/activate
 python comfy_image.py -f default.json "A beautiful landscape with mountains and a river"
+python comfy_image.py -f image-to-image.json -i input.png "A beautiful landscape with mountains and a river"
 ```
 
 
@@ -39,4 +40,12 @@ Usage:
 
 ```bash
 node comfy_image.mjs -f default.json "A beautiful landscape with mountains and a river"
+node comfy_image.mjs -f image-to-image.json -i input.png "A beautiful landscape with mountains and a river"
 ```
+
+
+## Input images
+
+The standard *Load Image* node only takes the name of a file in the *ComfyUI* `input` folder.  If an input value is image data (Python: `bytes` or a PIL `Image`; JavaScript: `ArrayBuffer`, typed array, `Blob` or `File`), it is first uploaded to the `input/comfy_image/` folder (via `/upload/image`, named by content hash so repeated uploads overwrite) and the value is replaced by the uploaded filename.  Map the input name to the *Load Image* node's `image` field in the `.paths.json` file, e.g. `"image": "$['29'].inputs.image"`.  A string value is used as-is, as the name of an existing file in the `input` folder.
+
+In JavaScript, call `inputs = await comfy.uploadImageInputs(inputs)` before `comfy.completePrompt(inputs)`.  In Python, `generate_image()` does this automatically.
