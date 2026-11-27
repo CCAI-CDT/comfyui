@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 // ComfyUI Image Generation
 // Dan Jackson, 2026.
 
@@ -7,6 +8,24 @@ class ComfyUI {
     static DEFAULT_PROMPT_FILE = "default.json";
     static UPLOAD_SUBFOLDER = "comfy_image";  // Subfolder of the ComfyUI 'input' folder that input images are uploaded to
 
+    // Default paths for the input names (see README for the path syntax)
+    static DEFAULT_PATHS = {
+        text: [
+            "KSampler|KSamplerAdvanced|SamplerCustom|CFGGuider|BasicGuider/positive|conditioning/text",
+            "KSampler|KSamplerAdvanced|SamplerCustom|CFGGuider|BasicGuider/positive|conditioning/positive|conditioning/text",  // via one intermediate node
+        ],
+        negative_text: [
+            "KSampler|KSamplerAdvanced|SamplerCustom|CFGGuider/negative/text",
+            "KSampler|KSamplerAdvanced|SamplerCustom|CFGGuider/negative/negative|conditioning/text",  // via one intermediate node
+        ],
+        seed: "KSampler|KSamplerAdvanced|SamplerCustom|RandomNoise/seed|noise_seed",
+        denoise: "KSampler|BasicScheduler|SDTurboScheduler/denoise",
+        width: "EmptyLatentImage|EmptySD3LatentImage|ResizeImageMaskNode/width|resize_type.width",
+        height: "EmptyLatentImage|EmptySD3LatentImage|ResizeImageMaskNode/height|resize_type.height",
+        image: "LoadImage/image",
+    };
+
+    // paths: optional overrides of DEFAULT_PATHS, by input name (a null value disables a default)
     constructor(serverAddress, promptData, paths = null) {
         this.serverAddress = serverAddress || ComfyUI.DEFAULT_SERVER_ADDRESS;
         this.promptData = promptData;
@@ -55,182 +74,120 @@ class ComfyUI {
         return result;
     }
 
-    static async fetchPromptFile(promptFilename, promptPathsFile = true) {
-        // Automatically determine paths filename (optional: it may not exist if inputs specify their own JSONPath)
-        const pathsOptional = (promptPathsFile === true);
-        if (pathsOptional) {
-            promptPathsFile = promptFilename.replace(/\.[^/.]+$/, "") + ".paths.json";
-        }
+    // Read and parse a prompt (API-format workflow) JSON file
+    static async loadPrompt(promptFile) {
+        const contents = await ComfyUI.fetchFile(promptFile);
+        if (contents === null) throw new Error(`Could not read prompt file '${promptFile}'`);
+        const promptData = ComfyUI.parsePrompt(contents);
+        if (promptData === null) throw new Error(`No prompt data in '${promptFile}'`);
+        return promptData;
+    }
 
-        const rawPromptData = await ComfyUI.fetchFile(promptFilename);
-        let rawPaths = await ComfyUI.fetchFile(promptPathsFile, true, pathsOptional);
-
-        return {
-            ...ComfyUI.parsePromptContents(rawPromptData, rawPaths),
-            promptContents: rawPromptData,
-            pathsContents: rawPaths,
+    // Parse JSON text (or pass through already-parsed data): empty or missing contents result in null
+    static #parseJson(contents, what) {
+        if (contents === null || contents === undefined) return null;
+        if (typeof contents !== 'string') return contents;
+        if (contents.trim() === '') return null;
+        try {
+            return JSON.parse(contents);
+        } catch (err) {
+            throw new SyntaxError(`Invalid ${what} JSON: ${err.message}`);
         }
     }
 
-    // Parse prompt (and optional paths) file contents: JSON text, or already-parsed objects.
-    // Empty or missing contents result in null.
-    static parsePromptContents(promptContents, pathsContents = null) {
-        const parse = (contents, what) => {
-            if (contents === null || contents === undefined) return null;
-            if (typeof contents !== 'string') return contents;
-            if (contents.trim() === '') return null;
-            try {
-                return JSON.parse(contents);
-            } catch (err) {
-                throw new SyntaxError(`Invalid ${what} JSON: ${err.message}`);
-            }
-        };
-        return {
-            promptData: parse(promptContents, 'prompt'),
-            paths: parse(pathsContents, 'paths'),
-        };
+    // Parse prompt contents: JSON text, or already-parsed data (empty or missing contents result in null)
+    static parsePrompt(contents) {
+        return ComfyUI.#parseJson(contents, 'prompt');
     }
 
-    // Support single-element access subset of JSONPath
-    static parseJsonPath(path) {
+    // Parse path overrides: JSON text, or already-parsed data (empty or missing contents result in null)
+    static parsePaths(contents) {
+        return ComfyUI.#parseJson(contents, 'paths');
+    }
+
+    // Split a path string into segments, each a list of alternative names
+    static #parsePath(path) {
         if (typeof path !== 'string') {
-            throw new TypeError(`JSONPath must be a string, not ${typeof path}`);
+            throw new TypeError(`Path must be a string (or an array of strings), not ${path === null ? 'null' : typeof path}`);
         }
-        const original = path;
-        const error = (message, pos) => new SyntaxError(`Invalid JSONPath '${original}' at position ${pos}: ${message}`);
-        const isNameChar = (c) => /[A-Za-z0-9_]/.test(c) || c.charCodeAt(0) >= 0x80;
-        const isDigit = (c) => c >= '0' && c <= '9';
-        const isSpace = (c) => c === ' ' || c === '\t' || c === '\n' || c === '\r';
-        const escapes = { '"': '"', "'": "'", '\\': '\\', '/': '/', 'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t' };
-        // Normalize the optional root
-        let offset = 0;
-        if (!path.startsWith('$')) {
-            if (path.startsWith('[') || path.startsWith('.')) {
-                path = '$' + path;
-                offset = -1;
-            } else {
-                path = '$.' + path;
-                offset = -2;
-            }
-        }
-        const segments = [];
-        const n = path.length;
-        let i = 1;
-        while (i < n) {
-            let c = path[i];
-            if (c === '.') {
-                i++;
-                if (path[i] === '.') throw error("recursive descent '..' is not supported", i - 1 + offset);
-                if (path[i] === '*') throw error("wildcard '*' is not supported", i + offset);
-                const start = i;
-                while (i < n && isNameChar(path[i])) i++;
-                if (i === start) throw error("expected a member name after '.'", i + offset);
-                segments.push(path.slice(start, i));
-            } else if (c === '[') {
-                i++;
-                while (i < n && isSpace(path[i])) i++;
-                if (i >= n) throw error("unterminated '['", i + offset);
-                c = path[i];
-                if (c === '*') throw error("wildcard '*' is not supported", i + offset);
-                if (c === '?') throw error("filter expressions '[?(...)]' are not supported", i + offset);
-                if (c === '(') throw error("script expressions '[(...)]' are not supported", i + offset);
-                if (c === ':') throw error("slices '[start:end]' are not supported", i + offset);
-                if (c === "'" || c === '"') {
-                    const quote = c;
-                    i++;
-                    let name = '';
-                    while (true) {
-                        if (i >= n) throw error("unterminated string", i + offset);
-                        c = path[i];
-                        if (c === quote) {
-                            i++;
-                            break;
-                        }
-                        if (c === '\\') {
-                            i++;
-                            if (i >= n) throw error("unterminated escape sequence", i + offset);
-                            const e = path[i];
-                            if (Object.hasOwn(escapes, e)) {
-                                name += escapes[e];
-                                i++;
-                            } else if (e === 'u') {
-                                const hex = path.slice(i + 1, i + 5);
-                                if (!/^[0-9a-fA-F]{4}$/.test(hex)) throw error("invalid \\u escape sequence", i + offset);
-                                name += String.fromCharCode(parseInt(hex, 16));
-                                i += 5;
-                            } else {
-                                throw error(`invalid escape sequence '\\${e}'`, i + offset);
-                            }
-                        } else {
-                            name += c;
-                            i++;
-                        }
-                    }
-                    segments.push(name);
-                } else if (c === '-' || isDigit(c)) {
-                    const start = i;
-                    if (c === '-') i++;
-                    while (i < n && isDigit(path[i])) i++;
-                    const digits = path.slice(start, i);
-                    if (digits === '' || digits === '-') throw error("expected an array index", i + offset);
-                    segments.push(parseInt(digits, 10));
-                } else {
-                    throw error(`unexpected character '${c}' in '[...]'`, i + offset);
-                }
-                while (i < n && isSpace(path[i])) i++;
-                if (i >= n) throw error("unterminated '['", i + offset);
-                c = path[i];
-                if (c === ':') throw error("slices '[start:end]' are not supported", i + offset);
-                if (c === ',') throw error("multiple elements '[a,b,...]' are not supported", i + offset);
-                if (c !== ']') throw error(`expected ']' but found '${c}'`, i + offset);
-                i++;
-            } else {
-                throw error(`unexpected character '${c}'`, i + offset);
-            }
+        const segments = path.split('/').map((segment) => segment.split('|').map((name) => name.trim()));
+        if (segments.length < 2 || segments.some((names) => names.some((name) => name === ''))) {
+            throw new SyntaxError(`Invalid path '${path}': expected 'node/input', with non-empty names (see README)`);
         }
         return segments;
     }
 
-    // Validate a single step, returning the normalized key/index for the container
-    static #jsonPathStep(d, segment, path, create = false) {
-        if (typeof segment === 'number') {
-            if (!Array.isArray(d)) {
-                throw new TypeError(`JSONPath '${path}': index [${segment}] used on a non-array (${d === null ? 'null' : typeof d})`);
-            }
-            if (segment < -d.length || segment >= d.length) {
-                throw new RangeError(`JSONPath '${path}': index [${segment}] out of range (length ${d.length})`);
-            }
-            return segment < 0 ? d.length + segment : segment;
-        }
-        if (d === null || typeof d !== 'object' || Array.isArray(d)) {
-            throw new TypeError(`JSONPath '${path}': member '${segment}' used on a non-object (${d === null ? 'null' : Array.isArray(d) ? 'array' : typeof d})`);
-        }
-        if (!create && !Object.hasOwn(d, segment)) {
-            throw new Error(`JSONPath '${path}': member '${segment}' not found`);
-        }
-        return segment;
+    // Whether a value is a link to another node's output: [nodeId, outputIndex]
+    static #isLink(data, value) {
+        return Array.isArray(value) && value.length === 2 && typeof value[0] === 'string' && Number.isInteger(value[1]) && Object.hasOwn(data, value[0]);
     }
 
-    // Return the value at the JSONPath in data
-    static getJsonPath(data, path) {
-        let d = data;
-        for (const segment of ComfyUI.parseJsonPath(path)) {
-            d = d[ComfyUI.#jsonPathStep(d, segment, path)];
+    // Resolve a path to its matching locations: a list of [inputs object, input name].
+    // A path is a string, or an array of strings tried in order (the first that matches anything is used).
+    static resolvePath(data, path) {
+        for (const alternative of Array.isArray(path) ? path : [path]) {
+            const segments = ComfyUI.#parsePath(alternative);
+            // First segment: match the node id, title or class type
+            const first = segments[0];
+            let nodeIds = Object.keys(data).filter((id) => {
+                const node = data[id];
+                return node !== null && typeof node === 'object' && first.some((name) => name === id || name === node._meta?.title || name === node.class_type);
+            });
+            // Middle segments: follow links from the named inputs
+            for (const names of segments.slice(1, -1)) {
+                const next = [];
+                for (const id of nodeIds) {
+                    const inputs = data[id].inputs ?? {};
+                    for (const name of names) {
+                        const value = Object.hasOwn(inputs, name) ? inputs[name] : undefined;
+                        if (ComfyUI.#isLink(data, value) && !next.includes(value[0])) next.push(value[0]);
+                    }
+                }
+                nodeIds = next;
+            }
+            // Last segment: the named (non-link) inputs
+            const matches = [];
+            for (const id of nodeIds) {
+                const inputs = data[id].inputs;
+                if (inputs === null || typeof inputs !== 'object') continue;
+                for (const name of segments[segments.length - 1]) {
+                    if (Object.hasOwn(inputs, name) && !ComfyUI.#isLink(data, inputs[name])) matches.push([inputs, name]);
+                }
+            }
+            if (matches.length > 0) return matches;
         }
-        return d;
+        return [];
     }
 
-    // Set the value at the JSONPath in data (a final object member is created if it does not exist)
-    static setJsonPath(data, path, value) {
-        const segments = ComfyUI.parseJsonPath(path);
-        if (segments.length === 0) {
-            throw new Error(`JSONPath '${path}': cannot set the root element`);
+    // Return the value at the first match of the path (undefined if none)
+    static getPath(data, path) {
+        const matches = ComfyUI.resolvePath(data, path);
+        return matches.length > 0 ? matches[0][0][matches[0][1]] : undefined;
+    }
+
+    // Set the value at every match of the path, returning the number of matches (an error if none)
+    static setPath(data, path, value) {
+        const matches = ComfyUI.resolvePath(data, path);
+        if (matches.length === 0) {
+            throw new Error(`Path ${JSON.stringify(path)} did not match any (non-linked) node input.`);
         }
-        let d = data;
-        for (const segment of segments.slice(0, -1)) {
-            d = d[ComfyUI.#jsonPathStep(d, segment, path)];
+        for (const [inputs, name] of matches) {
+            inputs[name] = value;
         }
-        d[ComfyUI.#jsonPathStep(d, segments[segments.length - 1], path, true)] = value;
+        return matches.length;
+    }
+
+    // The path for an input name: from the overrides, then the defaults, otherwise the name is used as a path itself
+    pathFor(key) {
+        if (this.paths !== undefined && this.paths !== null && Object.hasOwn(this.paths, key)) return this.paths[key];
+        if (Object.hasOwn(ComfyUI.DEFAULT_PATHS, key)) return ComfyUI.DEFAULT_PATHS[key];
+        return key;
+    }
+
+    // Return the workflow's current value for an input name (undefined if not found)
+    getValue(key) {
+        const path = this.pathFor(key);
+        return path === null ? undefined : ComfyUI.getPath(this.promptData, path);
     }
 
     // Whether an input value is image data to be uploaded (rather than, e.g., a string filename already on the server)
@@ -238,14 +195,52 @@ class ComfyUI {
         return value instanceof ArrayBuffer || ArrayBuffer.isView(value) || (typeof Blob !== 'undefined' && value instanceof Blob);
     }
 
-    // Determine an image file extension from its data (defaults to '.png')
-    static #imageExtension(bytes) {
+    // Determine an image file type from its data (defaults to PNG)
+    static #imageType(bytes) {
         const ascii = (start, end) => String.fromCharCode(...bytes.subarray(start, end));
-        if (bytes[0] === 0x89 && ascii(1, 4) === 'PNG') return '.png';
-        if (bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) return '.jpg';
-        if (ascii(0, 6) === 'GIF87a' || ascii(0, 6) === 'GIF89a') return '.gif';
-        if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') return '.webp';
-        return '.png';
+        if (bytes[0] === 0x89 && ascii(1, 4) === 'PNG') return { extension: '.png', mimeType: 'image/png' };
+        if (bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) return { extension: '.jpg', mimeType: 'image/jpeg' };
+        if (ascii(0, 6) === 'GIF87a' || ascii(0, 6) === 'GIF89a') return { extension: '.gif', mimeType: 'image/gif' };
+        if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') return { extension: '.webp', mimeType: 'image/webp' };
+        return { extension: '.png', mimeType: 'image/png' };
+    }
+
+    // Image data (ArrayBuffer, typed array, Blob or File) as a Uint8Array
+    static async #imageBytes(imageData) {
+        if (typeof Blob !== 'undefined' && imageData instanceof Blob) {
+            return new Uint8Array(await imageData.arrayBuffer());
+        } else if (ArrayBuffer.isView(imageData)) {
+            return new Uint8Array(imageData.buffer, imageData.byteOffset, imageData.byteLength);
+        } else if (imageData instanceof ArrayBuffer) {
+            return new Uint8Array(imageData);
+        }
+        throw new TypeError('Image data must be an ArrayBuffer, typed array, Blob or File');
+    }
+
+    // Return a URL for an image, e.g. for an <img> element's src.
+    // image: a result from generateImage() ({ data }), or image data (ArrayBuffer, typed array, Blob or File).
+    // By default, an object URL for a Blob ('blob:...'): release it with URL.revokeObjectURL() when no longer needed.
+    // Otherwise, with dataUrl true, an encoded data URL ('data:image/png;base64,...'), which needs no releasing.
+    static async imageUrl(image, dataUrl = false) {
+        const imageData = image !== null && typeof image === 'object' && !ComfyUI.isImageData(image) ? image.data : image;
+        const bytes = await ComfyUI.#imageBytes(imageData);
+        const { mimeType } = ComfyUI.#imageType(bytes);
+        if (!dataUrl) {
+            return URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+        }
+        let base64;
+        if (typeof Uint8Array.prototype.toBase64 === 'function') {
+            base64 = bytes.toBase64();
+        } else if (typeof Buffer !== 'undefined') {
+            base64 = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+        } else {
+            let binary = '';
+            for (let i = 0; i < bytes.length; i += 0x8000) {
+                binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+            }
+            base64 = btoa(binary);
+        }
+        return `data:${mimeType};base64,${base64}`;
     }
 
     // Name by content hash (where available), so that re-uploading the same image overwrites the previous copy
@@ -257,19 +252,12 @@ class ComfyUI {
         } else {
             name = Date.now().toString(16) + '-' + Math.floor(Math.random() * 2**32).toString(16).padStart(8, '0');
         }
-        return name + ComfyUI.#imageExtension(bytes);
+        return name + ComfyUI.#imageType(bytes).extension;
     }
 
     // Upload image data (ArrayBuffer, typed array, Blob or File) to the ComfyUI 'input' folder, returning the name to use for a LoadImage node
     async uploadImage(imageData, verbose = false) {
-        let bytes;
-        if (typeof Blob !== 'undefined' && imageData instanceof Blob) {
-            bytes = new Uint8Array(await imageData.arrayBuffer());
-        } else if (ArrayBuffer.isView(imageData)) {
-            bytes = new Uint8Array(imageData.buffer, imageData.byteOffset, imageData.byteLength);
-        } else {
-            bytes = new Uint8Array(imageData);
-        }
+        const bytes = await ComfyUI.#imageBytes(imageData);
         const filename = await ComfyUI.#imageName(bytes);
         if (verbose) {
             console.error("UPLOADING:", filename, bytes.byteLength, "bytes");
@@ -303,65 +291,31 @@ class ComfyUI {
         return result;
     }
 
-    // Image data inputs must first be uploaded with uploadImageInputs()
-    completePrompt(inputs, queryValues) {
+    // Return a copy of the prompt data with the inputs set (each at every match of its path)
+    // Image data inputs must first be uploaded with uploadImageInputs() (or use preparePrompt())
+    completePrompt(inputs) {
         // If inputs is a string, assume only the prompt is given
         if (typeof inputs === 'string') {
             inputs = { 'text': inputs };
         }
-        
+
         // Clone prompt JSON data
         const data = JSON.parse(JSON.stringify(this.promptData));
 
         // Set specified inputs
         if (inputs !== undefined && inputs !== null) {
             for (const key in inputs) {
-                if (!queryValues && ComfyUI.isImageData(inputs[key])) {
-                    throw new Error(`Input '${key}' is image data: upload it first with uploadImageInputs()`);
+                if (ComfyUI.isImageData(inputs[key])) {
+                    throw new Error(`Input '${key}' is image data: upload it first with uploadImageInputs() (or use preparePrompt())`);
                 }
-                // Keys beginning with '$' are used as a JSONPath directly, otherwise look up in the paths
-                let path = null;
-                if (key.startsWith('$')) {
-                    path = key;
-                } else if (this.paths !== undefined && this.paths !== null && Object.hasOwn(this.paths, key)) {
-                    path = this.paths[key];
-                }
+                const path = this.pathFor(key);
                 if (path === null) {
-                    // Locate the first matching key, depth-first search
-                    function findKey(obj, filter) {
-                        if (obj != null && typeof obj === 'object') {
-                            for (const [key, value] of Object.entries(obj)) {
-                                if (!filter(obj, key, value)) {
-                                    return false;
-                                }
-                                if (!findKey(value, filter)) {
-                                    return false;
-                                }
-                            }
-                        }
-                        return true;
-                    };
-                    let found = false;
-                    findKey(data, (o, k, v) => {
-                        if (!found && k === key) {
-                            if (queryValues) {
-                                inputs[key ] = o[k];
-                            } else {
-                                o[k] = inputs[key];
-                            }
-                            found = true;
-                        }
-                        return !found;
-                    });
-                    if (!found) {
-                        throw new Error(`Path for input '${key}' was not specified, and a search did not find a matching key in the prompt data.`);
-                    }
-                } else {
-                    if (queryValues) {
-                        inputs[key] = ComfyUI.getJsonPath(data, path);
-                    } else {
-                        ComfyUI.setJsonPath(data, path, inputs[key]);
-                    }
+                    throw new Error(`Input '${key}' has its path disabled.`);
+                }
+                try {
+                    ComfyUI.setPath(data, path, inputs[key]);
+                } catch (err) {
+                    throw new Error(`Input '${key}': ${err.message}`);
                 }
             }
         }
@@ -369,7 +323,13 @@ class ComfyUI {
         return data;
     }
 
-    async saveImages(imageResults) {
+    // Upload any image data inputs, then return a copy of the prompt data with the inputs set
+    async preparePrompt(inputs, verbose = false) {
+        return this.completePrompt(await this.uploadImageInputs(inputs, verbose));
+    }
+
+    // Save image results to files in the current folder, returning a list of { node_id, index, filename } (Node.js only)
+    static async saveImages(imageResults) {
         const fs = await import('node:fs');
         // Process the generated images
         const nowMs = globalThis.performance ? performance.timeOrigin + performance.now() : Date.now();
@@ -393,6 +353,7 @@ class ComfyUI {
         return imageFiles;
     }
 
+    // Queue the prompt data and wait for it to run, returning the output images: a list of { node_id, index, data: ArrayBuffer }
     async generateImage(data, verbose = false) {
         const serverAddress = this.serverAddress;
         let ws = null;
@@ -511,9 +472,20 @@ class ComfyUI {
 
     }
 
+    // Generate images from a prompt file in one call: load, upload any image inputs, set the inputs, generate and save (Node.js only).
+    // Returns the saved files: a list of { node_id, index, filename }.
+    static async generate(inputs = null, { promptFile = ComfyUI.DEFAULT_PROMPT_FILE, serverAddress = ComfyUI.DEFAULT_SERVER_ADDRESS, paths = null, verbose = false } = {}) {
+        const comfy = new ComfyUI(serverAddress, await ComfyUI.loadPrompt(promptFile), paths);
+        const data = await comfy.preparePrompt(inputs, verbose);
+        if (verbose) console.error("GENERATING...");
+        const imageResults = await comfy.generateImage(data, verbose);
+        return await ComfyUI.saveImages(imageResults);
+    }
+
 }
 
 
+// Command-line interface: generate images, printing the output file details (as JSON lines)
 async function main() {
     try {
         let verbose = false;
@@ -566,9 +538,11 @@ async function main() {
 
         if (verbose) console.error("PROMPT:", promptText);
         let inputs = {
-            'text': promptText,
             'seed': Math.floor(Math.random() * 2**32),
         };
+        if (promptText !== null) {  // otherwise keep the workflow's prompt
+            inputs.text = promptText;
+        }
         if (denoise !== null) {
             inputs.denoise = denoise;
         }
@@ -576,21 +550,14 @@ async function main() {
             inputs.image = await ComfyUI.fetchFile(imageFile, false);
             if (!inputs.image) throw new Error(`Could not read image file '${imageFile}'`);
         }
-        const { promptData, paths } = await ComfyUI.fetchPromptFile(promptFile, true);
-        const serverAddress = ComfyUI.DEFAULT_SERVER_ADDRESS;
-        const comfy = new ComfyUI(serverAddress, promptData, paths);
-        inputs = await comfy.uploadImageInputs(inputs, verbose);
-        const data = comfy.completePrompt(inputs);
-        if (verbose) console.error("GENERATING...", data);
-        const imageResults = await comfy.generateImage(data, verbose);
-        if (verbose) console.error("SAVING...", imageResults);
-        const imageFiles = await comfy.saveImages(imageResults);
+        const imageFiles = await ComfyUI.generate(inputs, { promptFile, verbose });
         if (verbose) console.error("IMAGES:", imageFiles);
         for (const imageFile of imageFiles) {
             console.log(JSON.stringify(imageFile));
         }
     } catch (err) {
         console.error("ERROR: Problem! ", err);
+        if (typeof process !== 'undefined') process.exitCode = 1;
         if (err.stack) {
             console.error(err.stack);
         }
@@ -598,4 +565,4 @@ async function main() {
 }
 
 // Hack to work as a module or standard JS file (top-level await a regexp divided, otherwise an undefined variable divided followed by a comment)
-if(0)typeof await/0//0; export default ComfyUI; if (import.meta.main) { await main(); }
+if(0)typeof await/0//0; export default ComfyUI; export { ComfyUI, main }; if (import.meta.main) { await main(); }

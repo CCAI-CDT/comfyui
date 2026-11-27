@@ -1,0 +1,30 @@
+{
+  "name": "comfy_image",
+  "version": "0.1.0",
+  "description": "Generate images with ComfyUI API-format workflows, setting inputs (prompt, seed, image, ...) by name.",
+  "type": "module",
+  "main": "./comfy_image.mjs",
+  "exports": {
+    ".": "./comfy_image.mjs",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "comfy_image": "comfy_image.mjs"
+  },
+  "files": [
+    "comfy_image.mjs"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "keywords": [
+    "comfyui",
+    "stable-diffusion",
+    "image-generation"
+  ],
+  "author": "Dan Jackson",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CCAI-CDT/comfyui.git"
+  }
+}

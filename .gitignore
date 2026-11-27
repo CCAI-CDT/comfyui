@@ -3,3 +3,8 @@
 output_*.png
 __pycache__/
 *.pyc
+node_modules/
+*.egg-info/
+build/
+dist/
+*.tgz

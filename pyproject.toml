@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "comfy_image"
+version = "0.1.0"
+description = "Generate images with ComfyUI API-format workflows, setting inputs (prompt, seed, image, ...) by name."
+readme = "README.md"
+requires-python = ">=3.9"
+authors = [{ name = "Dan Jackson" }]
+keywords = ["comfyui", "stable-diffusion", "image-generation"]
+dependencies = [
+    "pillow",
+    "websockets>=11",
+]
+
+[project.urls]
+Repository = "https://github.com/CCAI-CDT/comfyui"
+
+[project.scripts]
+comfy_image = "comfy_image:main"
+
+[tool.setuptools]
+py-modules = ["comfy_image"]

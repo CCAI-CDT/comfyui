@@ -185,19 +185,17 @@ button {
 		</select>
 
 		<label for="browse-prompt-file" class="browse-row" hidden>Prompt file:</label>
-		<input type="file" id="browse-prompt-file" class="browse-row" accept=".json,application/json" multiple hidden title="Select a prompt file (optionally also select its .paths.json file)">
-		<label for="browse-paths-file" class="browse-row" hidden>Paths file:</label>
-		<input type="file" id="browse-paths-file" class="browse-row" accept=".json,application/json" hidden title="(Optional) Select a paths file">
+		<input type="file" id="browse-prompt-file" class="browse-row" accept=".json,application/json" hidden title="Select a prompt file (API format JSON)">
 
 		<details id="contents-details" class="full-row">
-			<summary>Prompt and paths file contents</summary>
+			<summary>Prompt file contents and path overrides</summary>
 			<div>
 				<div>
 					<label for="prompt-contents">Prompt file contents (API format JSON):</label>
 					<textarea id="prompt-contents" spellcheck="false"></textarea>
 				</div>
 				<div>
-					<label for="paths-contents">Paths file contents (optional JSON):</label>
+					<label for="paths-contents">Path overrides (optional JSON, e.g. <code>{"text": "Positive/text"}</code>):</label>
 					<textarea id="paths-contents" spellcheck="false"></textarea>
 				</div>
 				<button type="button" id="apply-contents">Use these contents</button>
@@ -245,6 +243,7 @@ const IMAGE_SIZE = false; // false; // 512; // 1024;
 // Currently-loaded workflow
 let comfy = null;
 let modelName = null;
+let generatedImageUrl = null;  // Object URL of the displayed generated image (revoked when replaced)
 
 function update_status(message) {
 	console.log('STATUS: ' + message);
@@ -262,9 +261,10 @@ function formatContents(contents) {
 	}
 }
 
-// Load a workflow from prompt (and optional paths) file contents
+// Load a workflow from prompt file contents (and optional path overrides)
 function loadWorkflow(name, promptContents, pathsContents, updateContents = true) {
-	const { promptData, paths } = ComfyUI.parsePromptContents(promptContents, pathsContents);
+	const promptData = ComfyUI.parsePrompt(promptContents);
+	const paths = ComfyUI.parsePaths(pathsContents);
 	if (!promptData) {
 		throw new Error('No prompt data.');
 	}
@@ -278,11 +278,7 @@ function loadWorkflow(name, promptContents, pathsContents, updateContents = true
 	}
 
 	// Only show the input image row if the workflow has an image input
-	let hasImage = false;
-	try {
-		comfy.completePrompt({ image: null }, true);
-		hasImage = true;
-	} catch {}
+	const hasImage = comfy.getValue('image') !== undefined;
 	for (const element of document.querySelectorAll('.image-row')) {
 		element.hidden = !hasImage;
 	}
@@ -290,55 +286,42 @@ function loadWorkflow(name, promptContents, pathsContents, updateContents = true
 
 	// Only show the denoise row if the workflow has a denoise value (shown as the placeholder)
 	const denoiseElement = document.getElementById('denoise');
-	let hasDenoise = false;
-	try {
-		const queryDenoise = { denoise: null };
-		comfy.completePrompt(queryDenoise, true);
-		hasDenoise = typeof queryDenoise.denoise === 'number';
-		denoiseElement.placeholder = hasDenoise ? String(queryDenoise.denoise) : '(default)';
-	} catch {}
+	const denoise = comfy.getValue('denoise');
+	const hasDenoise = typeof denoise === 'number';
+	denoiseElement.placeholder = hasDenoise ? String(denoise) : '(default)';
 	for (const element of document.querySelectorAll('.denoise-row')) {
 		element.hidden = !hasDenoise;
 	}
 
-	// Try to populate the placeholder with the prompt's default value
+	// Populate the placeholder with the prompt's default value
 	const promptElement = document.getElementById('prompt');
-	promptElement.placeholder = '';
-	try {
-		const queryPrompt = { text: null };
-		comfy.completePrompt(queryPrompt, true);
-		if (queryPrompt.text) {
-			promptElement.placeholder = queryPrompt.text;
-		}
+	const text = comfy.getValue('text');
+	promptElement.placeholder = typeof text === 'string' ? text : '';
+	if (text === undefined) {
+		update_status('Ready (' + modelName + '). Warning: Could not find the prompt text in the workflow.');
+	} else {
 		update_status('Ready (' + modelName + ').');
-	} catch (error) {
-		update_status('Ready (' + modelName + '). Warning: Could not get default prompt value: ' + error);
 	}
 }
 
-// Load one of the predefined workflows (fetched from the server, with its optional .paths.json)
+// Load one of the predefined workflows (fetched from the server)
 async function loadPredefined(promptFile) {
 	const name = promptFile.replace(/\.[^/.]+$/, '');
 	update_status('Loading... ' + name);
 	try {
-		const { promptContents, pathsContents } = await ComfyUI.fetchPromptFile(promptFile, true);
+		const promptContents = await ComfyUI.fetchFile(promptFile);
 		if (!promptContents) {
 			throw new Error(`Could not fetch '${promptFile}'.`);
 		}
-		loadWorkflow(name, promptContents, pathsContents);
+		loadWorkflow(name, promptContents, null);
 	} catch (error) {
 		update_status('Error loading workflow: ' + error.message);
 	}
 }
 
-// Load the workflow from the browsed file(s)
+// Load the workflow from the browsed file
 async function loadBrowsed() {
-	const promptFiles = [...document.getElementById('browse-prompt-file').files];
-	const pathsFiles = [...document.getElementById('browse-paths-file').files];
-	// Allow the paths file to be multi-selected alongside the prompt file
-	const isPaths = (file) => file.name.toLowerCase().endsWith('.paths.json');
-	const promptFile = promptFiles.find((file) => !isPaths(file));
-	const pathsFile = pathsFiles[0] || promptFiles.find(isPaths);
+	const promptFile = document.getElementById('browse-prompt-file').files[0];
 	if (!promptFile) {
 		update_status('Select a prompt file.');
 		return;
@@ -347,8 +330,7 @@ async function loadBrowsed() {
 	update_status('Loading... ' + name);
 	try {
 		const promptContents = await promptFile.text();
-		const pathsContents = pathsFile ? await pathsFile.text() : null;
-		loadWorkflow(name, promptContents, pathsContents);
+		loadWorkflow(name, promptContents, null);
 	} catch (error) {
 		update_status('Error loading workflow: ' + error.message);
 	}
@@ -418,7 +400,6 @@ async function started() {
 	const selectElement = document.getElementById('workflow-select');
 	selectElement.addEventListener('change', workflowSelected);
 	document.getElementById('browse-prompt-file').addEventListener('change', loadBrowsed);
-	document.getElementById('browse-paths-file').addEventListener('change', loadBrowsed);
 	document.getElementById('apply-contents').addEventListener('click', loadContents);
 	document.getElementById('input-image').addEventListener('change', updateInputImagePreview);
 	document.getElementById('clear-input-image').addEventListener('click', clearInputImage);
@@ -462,19 +443,21 @@ async function started() {
 			}
 			// console.log('INPUTS:', inputs);
 			const generatingName = modelName;
-			const data = comfy.completePrompt(await comfy.uploadImageInputs(inputs));
+			const data = await comfy.preparePrompt(inputs);
 			// console.log('DATA:', data);
 			const timeStart = performance.now();
 			const imageResults = await comfy.generateImage(data);
 			const duration = (performance.now() - timeStart) / 1000;
 			update_status(`Generated with ${generatingName}: ${imageResults.length} image(s) in ${duration.toFixed(3)} seconds.`);
-			const imageData = imageResults.length > 0 ? imageResults[0].data : null;
-			// console.log('IMG-DATA:', imageData);
-			const blob = imageData ? new Blob([new Uint8Array(imageData)], { type: 'image/png' }) : null;
-			// console.log('BLOB:', blob);
-			const imgUrl = blob ? URL.createObjectURL(blob) : '';
-			//console.log('IMG-URL:', imgUrl);
-			document.getElementById('generated-image').src = imgUrl;
+			if (generatedImageUrl) {
+				URL.revokeObjectURL(generatedImageUrl);
+				generatedImageUrl = null;
+			}
+			if (imageResults.length > 0) {
+				generatedImageUrl = await ComfyUI.imageUrl(imageResults[0]);
+			}
+			//console.log('IMG-URL:', generatedImageUrl);
+			document.getElementById('generated-image').src = generatedImageUrl ?? '';
 		} catch (error) {
 			update_status('Error generating image: ' + error);
 		} finally {

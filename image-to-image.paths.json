@@ -1,7 +1,0 @@
-{
-    "text": "$['24'].inputs.text",
-    "negative_text": "$['25'].inputs.text",
-    "seed": "$['26'].inputs.seed",
-    "denoise": "$['26'].inputs.denoise",
-    "image": "$['29'].inputs.image"
-}
