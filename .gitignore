@@ -8,3 +8,9 @@ node_modules/
 build/
 dist/
 *.tgz
+*.jpg
+*.jpeg
+*.png
+*.bmp
+*.webm
+

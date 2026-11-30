@@ -25,11 +25,17 @@ class ComfyUI {
         image: "LoadImage/image",
     };
 
+    // WebSocket output: images from this node type are sent over the WebSocket (not saved on the server)
+    static WEBSOCKET_OUTPUT_NODE = "SaveImageWebsocket";
+    static WEBSOCKET_OUTPUT_REPLACES = ["SaveImage", "PreviewImage"];  // Node types replaced by patchWebsocketOutput()
+
     // paths: optional overrides of DEFAULT_PATHS, by input name (a null value disables a default)
-    constructor(serverAddress, promptData, paths = null) {
+    // websocketOutput: patch prepared prompts so that images are returned over the WebSocket, not saved on the server
+    constructor(serverAddress, promptData, paths = null, websocketOutput = false) {
         this.serverAddress = serverAddress || ComfyUI.DEFAULT_SERVER_ADDRESS;
         this.promptData = promptData;
         this.paths = paths;
+        this.websocketOutput = websocketOutput;
     }
 
     // Browser uses fetch API, otherwise use filesystem
@@ -190,6 +196,23 @@ class ComfyUI {
         return path === null ? undefined : ComfyUI.getPath(this.promptData, path);
     }
 
+    // Replace the image-saving nodes (SaveImage, PreviewImage) in prompt data, in place, with SaveImageWebsocket nodes,
+    // so that their images are returned over the WebSocket rather than saved on the server. Returns the number replaced.
+    static patchWebsocketOutput(data) {
+        let count = 0;
+        for (const node of Object.values(data)) {
+            if (node !== null && typeof node === 'object' && ComfyUI.WEBSOCKET_OUTPUT_REPLACES.includes(node.class_type)) {
+                const inputs = node.inputs;
+                if (inputs !== null && typeof inputs === 'object' && Object.hasOwn(inputs, 'images')) {
+                    node.class_type = ComfyUI.WEBSOCKET_OUTPUT_NODE;
+                    node.inputs = { images: inputs.images };
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
+
     // Whether an input value is image data to be uploaded (rather than, e.g., a string filename already on the server)
     static isImageData(value) {
         return value instanceof ArrayBuffer || ArrayBuffer.isView(value) || (typeof Blob !== 'undefined' && value instanceof Blob);
@@ -256,9 +279,10 @@ class ComfyUI {
     }
 
     // Upload image data (ArrayBuffer, typed array, Blob or File) to the ComfyUI 'input' folder, returning the name to use for a LoadImage node
-    async uploadImage(imageData, verbose = false) {
+    // filename: optional name to upload as (overwriting any previous upload of that name), otherwise named by content hash
+    async uploadImage(imageData, verbose = false, filename = null) {
         const bytes = await ComfyUI.#imageBytes(imageData);
-        const filename = await ComfyUI.#imageName(bytes);
+        if (!filename) filename = await ComfyUI.#imageName(bytes);
         if (verbose) {
             console.error("UPLOADING:", filename, bytes.byteLength, "bytes");
         }
@@ -291,7 +315,7 @@ class ComfyUI {
         return result;
     }
 
-    // Return a copy of the prompt data with the inputs set (each at every match of its path)
+    // Return a copy of the prompt data with the inputs set (each at every match of its path), patched for websocketOutput if set
     // Image data inputs must first be uploaded with uploadImageInputs() (or use preparePrompt())
     completePrompt(inputs) {
         // If inputs is a string, assume only the prompt is given
@@ -318,6 +342,10 @@ class ComfyUI {
                     throw new Error(`Input '${key}': ${err.message}`);
                 }
             }
+        }
+
+        if (this.websocketOutput) {
+            ComfyUI.patchWebsocketOutput(data);
         }
 
         return data;
@@ -353,7 +381,51 @@ class ComfyUI {
         return imageFiles;
     }
 
+    // Parse a binary WebSocket message: an image as { nodeId (or null), data: ArrayBuffer }, or null if not an image.
+    // Event 1 (PREVIEW_IMAGE): 4-byte event type, 4-byte image format, image data.
+    // Event 4 (PREVIEW_IMAGE_WITH_METADATA): 4-byte event type, 4-byte metadata length, metadata JSON (with node_id), image data.
+    static #parseBinaryImage(buffer) {
+        if (buffer.byteLength < 8) return null;
+        const view = new DataView(buffer);
+        const event = view.getUint32(0);
+        if (event === 1) {
+            return { nodeId: null, data: buffer.slice(8) };
+        }
+        if (event === 4) {
+            const length = view.getUint32(4);
+            let metadata = {};
+            try {
+                metadata = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 8, length)));
+            } catch {
+                // Ignore invalid metadata
+            }
+            return { nodeId: metadata.node_id ?? null, data: buffer.slice(8 + length) };
+        }
+        return null;
+    }
+
+    // Describe a prompt rejected by the server (the /prompt response body)
+    static #promptError(body) {
+        let result;
+        try {
+            result = JSON.parse(body);
+        } catch {
+            return body;
+        }
+        const error = result.error ?? {};
+        let message = typeof error === 'object' ? (error.message ?? 'Unknown error') : String(error);
+        if (typeof error === 'object' && error.details) message += ` (${error.details})`;
+        for (const [nodeId, nodeError] of Object.entries(result.node_errors ?? {})) {
+            for (const item of nodeError.errors ?? []) {
+                message += `; node ${nodeId} (${nodeError.class_type}): ${item.message}`;
+                if (item.details) message += ` (${item.details})`;
+            }
+        }
+        return message;
+    }
+
     // Queue the prompt data and wait for it to run, returning the output images: a list of { node_id, index, data: ArrayBuffer }
+    // Images from SaveImageWebsocket nodes are received over the WebSocket; other output images are fetched from the server.
     async generateImage(data, verbose = false) {
         const serverAddress = this.serverAddress;
         let ws = null;
@@ -367,10 +439,39 @@ class ComfyUI {
                 console.error("CONNECTING:", websocketUrl);
             }
             ws = new WebSocket(websocketUrl);
+            ws.binaryType = 'arraybuffer';
+
+            // Queue every message as it arrives (so none are missed while awaiting anything else)
+            const messages = [];
+            let waiting = null;
+            let closedError = null;
+            ws.onmessage = (event) => {
+                if (waiting) {
+                    const { resolve } = waiting;
+                    waiting = null;
+                    resolve(event.data);
+                } else {
+                    messages.push(event.data);
+                }
+            };
+            const nextMessage = () => {
+                if (messages.length > 0) return Promise.resolve(messages.shift());
+                if (closedError) return Promise.reject(closedError);
+                return new Promise((resolve, reject) => { waiting = { resolve, reject }; });
+            };
             await new Promise((resolve, reject) => {
                 ws.onopen = () => resolve();
-                ws.onerror = (err) => reject(err);
+                ws.onerror = () => reject(new Error(`Could not connect to WebSocket: ${websocketUrl}`));
             });
+            ws.onerror = null;
+            ws.onclose = () => {
+                closedError = new Error("WebSocket closed before execution completed");
+                if (waiting) {
+                    const { reject } = waiting;
+                    waiting = null;
+                    reject(closedError);
+                }
+            };
 
             // Queue prompt
             const promptUrl = `http://${serverAddress}/prompt`;
@@ -383,42 +484,67 @@ class ComfyUI {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(promptData)
             });
+            if (!response.ok) {
+                throw new Error(`Prompt rejected by server: ${ComfyUI.#promptError(await response.text())}`);
+            }
             const queuedPrompt = await response.json();
             const promptId = queuedPrompt['prompt_id'];
             if (verbose) {
                 console.error("PROMPT-ID:", promptId);
             }
-            
-            // Monitor Execution Status
+
+            // Monitor execution, collecting any images sent over the WebSocket
+            const imageResults = [];
+            let error = null;
+            let currentNode = null;
             while (true) {
-                const out = await new Promise((resolve) => {
-                    ws.onmessage = (event) => resolve(event.data);
-                });
+                const out = await nextMessage();
                 if (typeof out === 'string') {
                     const message = JSON.parse(out);
+                    const messageData = message['data'];
+                    if (messageData === null || typeof messageData !== 'object' || messageData['prompt_id'] !== promptId) continue;
                     if (message['type'] === 'executing') {
-                        const data = message['data'];
-                        if (data['node'] === null && data['prompt_id'] === promptId) {
+                        currentNode = messageData['node'] ?? null;
+                        if (currentNode === null) {
                             break;  // Execution complete
                         }
+                    } else if (message['type'] === 'execution_error' || message['type'] === 'execution_interrupted') {
+                        error = message;
                     }
                 } else {
-                    // Binary data (preview images)
-                    continue;
+                    // Binary data: an image (a SaveImageWebsocket output, or a sampler's preview which is ignored)
+                    const parsed = ComfyUI.#parseBinaryImage(out);
+                    if (parsed === null) continue;
+                    const nodeId = parsed.nodeId ?? currentNode;
+                    const node = nodeId !== null && Object.hasOwn(data, nodeId) ? data[nodeId] : null;
+                    if (node !== null && typeof node === 'object' && node.class_type === ComfyUI.WEBSOCKET_OUTPUT_NODE) {
+                        const index = imageResults.filter((image) => image.node_id === nodeId).length;
+                        if (verbose) {
+                            console.error("WEBSOCKET-IMAGE:", nodeId, index, parsed.data.byteLength, "bytes");
+                        }
+                        imageResults.push({ 'node_id': nodeId, 'index': index, 'data': parsed.data });
+                    }
                 }
             }
             if (verbose) {
                 console.error("EXECUTION-COMPLETE:", promptId);
             }
 
+            if (error !== null) {
+                if (error['type'] === 'execution_interrupted') {
+                    throw new Error("Execution interrupted.");
+                }
+                const details = error['data'];
+                throw new Error(`Execution error in node ${details['node_id']} (${details['node_type']}): ${details['exception_type'] ?? ''}: ${details['exception_message'] ?? ''}`.trimEnd());
+            }
+
+            // Get history (for images saved on the server by other output nodes)
             if (verbose) {
                 console.error("GET HISTORY & IMAGES...");
             }
-
-            // Get history
             const historyResponse = await fetch(`http://${serverAddress}/history/${promptId}`);
             const historyData = await historyResponse.json();
-            const history = historyData[promptId];
+            const history = historyData[promptId] ?? {};
 
             // Get images
             async function getImage(filename, subfolder, folderType) {
@@ -430,26 +556,15 @@ class ComfyUI {
                 return await response.arrayBuffer();
             }
 
-            const outputImages = {};
-            for (const nodeId in history['outputs']) {
+            for (const nodeId in history['outputs'] ?? {}) {
                 const nodeOutput = history['outputs'][nodeId];
-                const imagesOutput = [];
-                if ('images' in nodeOutput) {
-                    for (const image of nodeOutput['images']) {
-                        const imageData = await getImage(image['filename'], image['subfolder'], image['type']);
-                        imagesOutput.push(imageData);
-                    }
-                }
-                outputImages[nodeId] = imagesOutput;
-            }
-
-            const imageResults = [];
-            for (const nodeId in outputImages) {
-                for (let i = 0; i < outputImages[nodeId].length; i++) {
+                const images = nodeOutput['images'] ?? [];
+                for (let i = 0; i < images.length; i++) {
+                    const image = images[i];
                     imageResults.push({
                         'node_id': nodeId,
                         'index': i,
-                        'data': outputImages[nodeId][i],
+                        'data': await getImage(image['filename'], image['subfolder'], image['type']),
                     });
                 }
             }
@@ -466,6 +581,7 @@ class ComfyUI {
 
         } finally {
             if (ws) {
+                ws.onclose = null;
                 ws.close();
             }
         }
@@ -474,8 +590,8 @@ class ComfyUI {
 
     // Generate images from a prompt file in one call: load, upload any image inputs, set the inputs, generate and save (Node.js only).
     // Returns the saved files: a list of { node_id, index, filename }.
-    static async generate(inputs = null, { promptFile = ComfyUI.DEFAULT_PROMPT_FILE, serverAddress = ComfyUI.DEFAULT_SERVER_ADDRESS, paths = null, verbose = false } = {}) {
-        const comfy = new ComfyUI(serverAddress, await ComfyUI.loadPrompt(promptFile), paths);
+    static async generate(inputs = null, { promptFile = ComfyUI.DEFAULT_PROMPT_FILE, serverAddress = ComfyUI.DEFAULT_SERVER_ADDRESS, paths = null, verbose = false, websocketOutput = false } = {}) {
+        const comfy = new ComfyUI(serverAddress, await ComfyUI.loadPrompt(promptFile), paths, websocketOutput);
         const data = await comfy.preparePrompt(inputs, verbose);
         if (verbose) console.error("GENERATING...");
         const imageResults = await comfy.generateImage(data, verbose);
@@ -493,12 +609,15 @@ async function main() {
         let promptText = null;
         let imageFile = null;
         let denoise = null;
+        let websocketOutput = false;
 
         // Iterate through process.args
         for (let i = 2; i < process.argv.length; i++) {
             const arg = process.argv[i];
             if (arg === '-v' || arg === '--verbose') {
                 verbose = true;
+            } else if (arg === '-w' || arg === '--websocket') {
+                websocketOutput = true;
             } else if (arg === '-f' || arg === '--file') {
                 i++;
                 if (i < process.argv.length) {
@@ -550,7 +669,7 @@ async function main() {
             inputs.image = await ComfyUI.fetchFile(imageFile, false);
             if (!inputs.image) throw new Error(`Could not read image file '${imageFile}'`);
         }
-        const imageFiles = await ComfyUI.generate(inputs, { promptFile, verbose });
+        const imageFiles = await ComfyUI.generate(inputs, { promptFile, verbose, websocketOutput });
         if (verbose) console.error("IMAGES:", imageFiles);
         for (const imageFile of imageFiles) {
             console.log(JSON.stringify(imageFile));

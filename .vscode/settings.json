@@ -6,6 +6,7 @@
 		"denoise",
 		"dpmpp",
 		"emaonly",
+		"lanczos",
 		"lowres",
 		"safetensors",
 		"sdxlturbo",

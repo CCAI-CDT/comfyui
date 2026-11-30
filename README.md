@@ -27,6 +27,7 @@ Usage:
 source .venv/bin/activate
 python comfy_image.py -f default.json "A beautiful landscape with mountains and a river"
 python comfy_image.py -f image-to-image.json -i input.png "A beautiful landscape with mountains and a river"
+python comfy_image.py -w -f default.json "A beautiful landscape"  # -w: return images over the WebSocket, not saved on the server
 ```
 
 As a library (installs the `comfy_image` module, its dependencies, and a `comfy_image` command):
@@ -62,11 +63,14 @@ Web page (to be able to directly choose the preset workflows, run a local web se
 
 * [comfy_image.html](./comfy_image.html)
 
+The page returns images over the WebSocket (see [Output images](#output-images)), so they are not saved on the server.  For workflows with an input image, *Camera* uses the camera instead of a fixed image: it generates continuously (each time the previous generation completes) until *Clear* is pressed, and *Pause*/*Play* pauses and resumes it (*Shift*+click to generate one image and stay paused).  Camera frames are uploaded under one name (`input/comfy_image/camera.jpg`, overwritten each time).  The camera needs a secure context (`http://localhost` or `https`).
+
 Usage:
 
 ```bash
 node comfy_image.mjs -f default.json "A beautiful landscape with mountains and a river"
 node comfy_image.mjs -f image-to-image.json -i input.png "A beautiful landscape with mountains and a river"
+node comfy_image.mjs -w -f default.json "A beautiful landscape"  # -w: return images over the WebSocket, not saved on the server
 ```
 
 As a library (Node.js 22.18 or later; installs the `comfy_image` module and command):
@@ -110,17 +114,18 @@ The same `ComfyUI` class in both languages (JavaScript `camelCase` / Python `sna
 
 | JavaScript | Python | Description |
 |---|---|---|
-| `DEFAULT_SERVER_ADDRESS`, `DEFAULT_PROMPT_FILE`, `UPLOAD_SUBFOLDER`, `DEFAULT_PATHS` | *(same)* | Class constants |
-| `ComfyUI.generate(inputs, { promptFile, serverAddress, paths, verbose })` | `ComfyUI.generate(inputs, prompt_file=, server_address=, paths=, verbose=)` | One call: load, prepare, generate and save |
+| `DEFAULT_SERVER_ADDRESS`, `DEFAULT_PROMPT_FILE`, `UPLOAD_SUBFOLDER`, `DEFAULT_PATHS`, `WEBSOCKET_OUTPUT_NODE`, `WEBSOCKET_OUTPUT_REPLACES` | *(same)* | Class constants |
+| `ComfyUI.generate(inputs, { promptFile, serverAddress, paths, verbose, websocketOutput })` | `ComfyUI.generate(inputs, prompt_file=, server_address=, paths=, verbose=, websocket_output=)` | One call: load, prepare, generate and save |
 | `ComfyUI.loadPrompt(file)` | `ComfyUI.load_prompt(file)` | Read and parse a workflow file |
 | `ComfyUI.parsePrompt(contents)`, `ComfyUI.parsePaths(contents)` | `ComfyUI.parse_prompt(contents)`, `ComfyUI.parse_paths(contents)` | Parse JSON text |
 | `ComfyUI.resolvePath(data, path)`, `getPath(data, path)`, `setPath(data, path, value)` | `ComfyUI.resolve_path(...)`, `get_path(...)`, `set_path(...)` | [Paths](#input-paths) |
+| `ComfyUI.patchWebsocketOutput(data)` | `ComfyUI.patch_websocket_output(data)` | Swap image-saving nodes for `SaveImageWebsocket`, in place ([Output images](#output-images)) |
 | `ComfyUI.isImageData(value)` | `ComfyUI.is_image_data(value)` | Whether a value is image data to upload |
-| `new ComfyUI(serverAddress, promptData, paths)` | `ComfyUI(server_address, prompt_data, paths=None)` | A workflow on a server |
+| `new ComfyUI(serverAddress, promptData, paths, websocketOutput)` | `ComfyUI(server_address, prompt_data, paths=None, websocket_output=False)` | A workflow on a server |
 | `comfy.pathFor(key)`, `comfy.getValue(key)` | `comfy.path_for(key)`, `comfy.get_value(key)` | Look up an input name in the workflow |
-| `comfy.uploadImage(image)` | `comfy.upload_image(image)` | Upload image data, returning its filename |
+| `comfy.uploadImage(image, verbose, filename)` | `comfy.upload_image(image, verbose, filename=None)` | Upload image data (optionally under a fixed name), returning its filename |
 | `comfy.uploadImageInputs(inputs)` | `comfy.upload_image_inputs(inputs)` | Copy of the inputs, with image data uploaded |
-| `comfy.completePrompt(inputs)` | `comfy.complete_prompt(inputs)` | Copy of the workflow with the inputs set (no network) |
+| `comfy.completePrompt(inputs)` | `comfy.complete_prompt(inputs)` | Copy of the workflow with the inputs set, patched if `websocketOutput` (no network) |
 | `comfy.preparePrompt(inputs)` | `comfy.prepare_prompt(inputs)` | Upload, then complete |
 | `comfy.generateImage(data)` | `comfy.generate_image(data)` | Run a workflow, returning `[{ node_id, index, data }]` |
 | `ComfyUI.saveImages(imageResults)` | `ComfyUI.save_images(image_results)` | Save to files (Node.js only), returning `[{ node_id, index, filename }]` |
@@ -178,3 +183,24 @@ Names containing `/` or `|` cannot be used in a path.  Match such nodes by their
 The standard *Load Image* node only takes the name of a file in the *ComfyUI* `input` folder.  If an input value is image data (Python: `bytes` or a PIL `Image`; JavaScript: `ArrayBuffer`, typed array, `Blob` or `File`), it is first uploaded to the `input/comfy_image/` folder (via `/upload/image`, named by content hash so repeated uploads overwrite) and the value is replaced by the uploaded filename.  The default `image` path sets the *Load Image* node's `image` input.  A string value is used as-is, as the name of an existing file in the `input` folder.
 
 `prepare_prompt()` / `preparePrompt()` and `ComfyUI.generate()` do this automatically.  `complete_prompt()` / `completePrompt()` does not use the network, so it gives an error for image data: upload it first with `upload_image_inputs()` / `uploadImageInputs()`.
+
+
+## Output images
+
+By default, output nodes such as *Save Image* write their images to the server's `output` folder (*Preview Image* writes to its `temp` folder), and the images are fetched from there after the workflow runs.  The ComfyUI API cannot delete these files.
+
+Instead, a *Save Image (Websocket)* node (`SaveImageWebsocket`, included with ComfyUI as `custom_nodes/websocket_image_save.py`) sends its images over the WebSocket connection, and nothing is saved on the server.  `generate_image()` / `generateImage()` collects these images (along with any saved by other output nodes), so a workflow that already has a `SaveImageWebsocket` node works without changes.
+
+To use it with an existing workflow, set `websocket_output` / `websocketOutput`: prepared prompts then have every `SaveImage` and `PreviewImage` node replaced by a `SaveImageWebsocket` node (using `ComfyUI.patch_websocket_output()` / `ComfyUI.patchWebsocketOutput()`, which you can also call on any prompt data yourself):
+
+```javascript
+const comfy = new ComfyUI(ComfyUI.DEFAULT_SERVER_ADDRESS, promptData, null, true);
+const imageResults = await comfy.generateImage(await comfy.preparePrompt({ text: "A beautiful landscape" }));  // Not saved on the server
+```
+
+```python
+comfy = ComfyUI(ComfyUI.DEFAULT_SERVER_ADDRESS, prompt_data, websocket_output=True)
+image_results = comfy.generate_image(comfy.prepare_prompt({'text': "A beautiful landscape"}))  # Not saved on the server
+```
+
+WebSocket images carry no workflow metadata, and are only sent to the client that queued the prompt (they cannot be fetched later).

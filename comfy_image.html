@@ -44,7 +44,7 @@ fieldset > .wide {
 fieldset > .span-2 {
 	grid-column: span 2;
 }
-#input-image-preview {
+#input-image-preview, #camera-preview {
 	display: block;
 	max-width: 256px;
 	max-height: 256px;
@@ -207,10 +207,13 @@ button {
 			<legend>Image Generation</legend>
 
 			<label for="input-image" class="image-row" hidden>Image:</label>
-			<input type="file" id="input-image" class="image-row span-2" accept="image/*" hidden title="Input image">
-			<button type="button" id="clear-input-image" class="image-row" hidden disabled title="Clear the input image">Clear</button>
+			<input type="file" id="input-image" class="image-row" accept="image/*" hidden title="Input image">
+			<button type="button" id="camera" class="image-row" hidden title="Use the camera as the input image, generating continuously">Camera</button>
+			<button type="button" id="camera-pause" hidden title="Pause or resume generating from the camera">Pause</button>
+			<button type="button" id="clear-input-image" class="image-row" hidden disabled title="Clear the input image (and stop the camera)">Clear</button>
 			<div id="input-image-preview-container" class="wide" hidden>
 				<img id="input-image-preview" alt="Input image preview">
+				<video id="camera-preview" muted playsinline hidden></video>
 			</div>
 
 			<label for="denoise" class="denoise-row" hidden>Denoise:</label>
@@ -239,11 +242,20 @@ button {
 const DEFAULT_PROMPT_FILE = null; // null to choose; "sdxlturbo_example.json"; // ComfyUI.DEFAULT_PROMPT_FILE;
 const SERVER_ADDRESS = ComfyUI.DEFAULT_SERVER_ADDRESS;
 const IMAGE_SIZE = false; // false; // 512; // 1024;
+const WEBSOCKET_OUTPUT = true;  // Patch workflows to return images over the WebSocket (SaveImageWebsocket), rather than saving them on the server
+const CAMERA_UPLOAD_NAME = 'camera.jpg';  // Camera frames are uploaded under this one name (overwritten each time), rather than by content hash
+const CAMERA_RETRY_DELAY = 2000;  // Delay (ms) before the next camera generation after an error
 
 // Currently-loaded workflow
 let comfy = null;
 let modelName = null;
 let generatedImageUrl = null;  // Object URL of the displayed generated image (revoked when replaced)
+let busy = 0;  // Number of generations in progress
+let cameraStream = null;  // Active camera MediaStream (null when not using the camera)
+let cameraSession = 0;  // Incremented when the camera is stopped (to abandon a camera that is still starting)
+let cameraTimer = null;  // Pending camera generation
+let cameraPaused = false;  // Camera generation paused (the camera and its preview stay on)
+let cameraFrameShown = false;  // A camera generation has been shown since the camera started (or resumed): no further animation
 
 function update_status(message) {
 	console.log('STATUS: ' + message);
@@ -268,7 +280,7 @@ function loadWorkflow(name, promptContents, pathsContents, updateContents = true
 	if (!promptData) {
 		throw new Error('No prompt data.');
 	}
-	comfy = new ComfyUI(SERVER_ADDRESS, promptData, paths);
+	comfy = new ComfyUI(SERVER_ADDRESS, promptData, paths, WEBSOCKET_OUTPUT);
 	modelName = name;
 	document.getElementById('generation-fieldset').disabled = false;
 
@@ -281,6 +293,9 @@ function loadWorkflow(name, promptContents, pathsContents, updateContents = true
 	const hasImage = comfy.getValue('image') !== undefined;
 	for (const element of document.querySelectorAll('.image-row')) {
 		element.hidden = !hasImage;
+	}
+	if (!hasImage) {
+		stopCamera();
 	}
 	updateInputImagePreview();
 
@@ -348,7 +363,7 @@ function loadContents() {
 	}
 }
 
-// Show a preview of the selected input image (if any, and if the workflow uses one)
+// Show a preview of the selected input image or the camera (if any, and if the workflow uses one)
 let inputImagePreviewUrl = null;
 function updateInputImagePreview() {
 	const imageElement = document.getElementById('input-image');
@@ -365,13 +380,143 @@ function updateInputImagePreview() {
 	} else {
 		previewElement.removeAttribute('src');
 	}
-	containerElement.hidden = !file || imageElement.hidden;
-	document.getElementById('clear-input-image').disabled = !file;
+	previewElement.hidden = !file;
+	document.getElementById('camera-preview').hidden = !cameraStream;
+	containerElement.hidden = !(file || cameraStream) || imageElement.hidden;
+	document.getElementById('clear-input-image').disabled = !(file || cameraStream);
+	// In camera mode, the Pause/Play button replaces the Camera button
+	const cameraElement = document.getElementById('camera');
+	const pauseElement = document.getElementById('camera-pause');
+	cameraElement.hidden = !!cameraStream || imageElement.hidden;
+	pauseElement.hidden = !cameraStream || imageElement.hidden;
+	pauseElement.textContent = cameraPaused ? 'Play' : 'Pause';
+	pauseElement.title = (cameraPaused ? 'Resume generating from the camera' : 'Pause generating from the camera') + ' (Shift+click: generate one image, then pause)';
 }
 
+function inputImageChanged() {
+	if (document.getElementById('input-image').files.length > 0) {
+		stopCamera();
+	}
+	updateInputImagePreview();
+}
+
+// Clear the input image, and stop the camera (back to the start state)
 function clearInputImage() {
+	stopCamera();
 	document.getElementById('input-image').value = '';
 	updateInputImagePreview();
+}
+
+// Use the camera as the input image: while active, generate continuously
+async function startCamera() {
+	if (cameraStream) return;
+	if (!navigator.mediaDevices?.getUserMedia) {
+		update_status('Camera not available (it requires a secure context, e.g. http://localhost or https).');
+		return;
+	}
+	const session = cameraSession;
+	let stream;
+	try {
+		update_status('Starting camera...');
+		stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+	} catch (error) {
+		update_status('Could not start camera: ' + error.message);
+		return;
+	}
+	if (session !== cameraSession || cameraStream) {  // Cleared (or started elsewhere) while starting
+		stream.getTracks().forEach((track) => track.stop());
+		return;
+	}
+	cameraStream = stream;
+	document.getElementById('input-image').value = '';
+	const videoElement = document.getElementById('camera-preview');
+	videoElement.srcObject = stream;
+	updateInputImagePreview();
+	try {
+		await videoElement.play();
+	} catch (error) {
+		stopCamera();
+		update_status('Could not play camera: ' + error.message);
+		return;
+	}
+	if (session !== cameraSession) return;
+	cameraPaused = false;
+	cameraFrameShown = false;
+	updateInputImagePreview();
+	update_status('Camera started.');
+	requestCameraGenerate();
+}
+
+// Pause or resume generating from the camera (Shift+click: generate one image, then stay paused)
+function toggleCameraPause(event) {
+	if (!cameraStream) return;
+	if (event?.shiftKey) {
+		cameraPaused = true;
+		if (cameraTimer !== null) {
+			clearTimeout(cameraTimer);
+			cameraTimer = null;
+		}
+		if (busy > 0) {
+			update_status('Camera paused (after the current generation).');  // The current generation is the one image
+		} else {
+			update_status('Camera: generating one image...');
+			generate(false);
+		}
+		updateInputImagePreview();
+		return;
+	}
+	cameraPaused = !cameraPaused;
+	if (cameraPaused) {
+		if (cameraTimer !== null) {
+			clearTimeout(cameraTimer);
+			cameraTimer = null;
+		}
+		update_status(busy > 0 ? 'Camera paused (after the current generation).' : 'Camera paused.');
+	} else {
+		cameraFrameShown = false;  // Show the animation again until the first new frame
+		update_status('Camera resumed.');
+		requestCameraGenerate();
+	}
+	updateInputImagePreview();
+}
+
+function stopCamera() {
+	if (cameraTimer !== null) {
+		clearTimeout(cameraTimer);
+		cameraTimer = null;
+	}
+	cameraSession++;
+	if (!cameraStream) return;
+	cameraStream.getTracks().forEach((track) => track.stop());
+	cameraStream = null;
+	cameraPaused = false;
+	cameraFrameShown = false;
+	document.getElementById('camera-preview').srcObject = null;
+	updateInputImagePreview();
+}
+
+// Generate from the camera once any pending generations are complete
+function requestCameraGenerate(delay = 0) {
+	if (cameraTimer !== null) clearTimeout(cameraTimer);
+	cameraTimer = setTimeout(() => {
+		cameraTimer = null;
+		if (cameraStream && !cameraPaused && busy === 0) generate(false);
+	}, delay);
+}
+
+// Capture the current camera frame as a JPEG Blob
+const cameraCanvas = document.createElement('canvas');
+function captureCameraFrame() {
+	const videoElement = document.getElementById('camera-preview');
+	if (!videoElement.videoWidth || !videoElement.videoHeight) {
+		throw new Error('Camera not ready.');
+	}
+	cameraCanvas.width = videoElement.videoWidth;
+	cameraCanvas.height = videoElement.videoHeight;
+	cameraCanvas.getContext('2d').drawImage(videoElement, 0, 0);
+	return new Promise((resolve, reject) => {
+		cameraCanvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('Could not capture camera frame.')), 'image/jpeg', 0.9);
+	});
 }
 
 function showBrowse(show) {
@@ -396,73 +541,99 @@ async function workflowSelected() {
 	}
 }
 
+// Generate an image from the current inputs (manual: from the Generate button, rather than the camera)
+async function generate(manual) {
+	if (!comfy) {
+		update_status('Not ready (no workflow loaded).');
+		return;
+	}
+	busy++;
+	let failed = false;
+	// While the camera runs, only animate until its first frame is shown (since it started or resumed)
+	if (!(cameraStream && !cameraPaused && cameraFrameShown)) {
+		document.querySelector('.image').classList.add('generating');
+	}
+	try {
+		const promptElement = document.getElementById('prompt');
+		const prompt = promptElement.value;
+		if (manual) {
+			promptElement.select();
+		}
+		update_status('Generating image for prompt: ' + prompt);
+		const inputs = {};
+		if (prompt) {
+			inputs.text = prompt;
+		}
+		const denoiseElement = document.getElementById('denoise');
+		if (!denoiseElement.hidden && denoiseElement.value !== '') {
+			const denoise = parseFloat(denoiseElement.value);
+			if (isNaN(denoise)) {
+				throw new Error('Invalid denoise value: ' + denoiseElement.value);
+			}
+			inputs.denoise = denoise;
+		}
+		if (document.getElementById('randomize-seed').checked) {
+			inputs.seed = Math.floor(Math.random() * 4294967295);
+		}
+		const imageElement = document.getElementById('input-image');
+		if (!imageElement.hidden) {
+			if (cameraStream) {
+				// Upload under a fixed name, so camera frames do not accumulate on the server
+				inputs.image = await comfy.uploadImage(await captureCameraFrame(), false, CAMERA_UPLOAD_NAME);
+			} else if (imageElement.files.length > 0) {
+				inputs.image = imageElement.files[0];
+			}
+		}
+		if (IMAGE_SIZE) {
+			inputs.width = IMAGE_SIZE.length > 0 ? IMAGE_SIZE[0] : IMAGE_SIZE;
+			inputs.height = IMAGE_SIZE.length > 1 ? IMAGE_SIZE[1] : IMAGE_SIZE;
+		}
+		const generatingName = modelName;
+		const data = await comfy.preparePrompt(inputs);
+		const timeStart = performance.now();
+		const imageResults = await comfy.generateImage(data);
+		const duration = (performance.now() - timeStart) / 1000;
+		update_status(`Generated with ${generatingName}: ${imageResults.length} image(s) in ${duration.toFixed(3)} seconds.`);
+		if (generatedImageUrl) {
+			URL.revokeObjectURL(generatedImageUrl);
+			generatedImageUrl = null;
+		}
+		if (imageResults.length > 0) {
+			generatedImageUrl = await ComfyUI.imageUrl(imageResults[0]);
+		}
+		document.getElementById('generated-image').src = generatedImageUrl ?? '';
+		if (cameraStream && generatedImageUrl) {
+			cameraFrameShown = true;
+		}
+	} catch (error) {
+		failed = true;
+		update_status('Error generating image: ' + error.message);
+	} finally {
+		busy--;
+		if (busy === 0) {
+			document.querySelector('.image').classList.remove('generating');
+			if (cameraStream && !cameraPaused) {
+				requestCameraGenerate(failed ? CAMERA_RETRY_DELAY : 0);
+			}
+		}
+	}
+}
+
 async function started() {
 	const selectElement = document.getElementById('workflow-select');
 	selectElement.addEventListener('change', workflowSelected);
 	document.getElementById('browse-prompt-file').addEventListener('change', loadBrowsed);
 	document.getElementById('apply-contents').addEventListener('click', loadContents);
-	document.getElementById('input-image').addEventListener('change', updateInputImagePreview);
+	document.getElementById('input-image').addEventListener('change', inputImageChanged);
+	document.getElementById('camera').addEventListener('click', startCamera);
+	document.getElementById('camera-pause').addEventListener('click', toggleCameraPause);
 	document.getElementById('clear-input-image').addEventListener('click', clearInputImage);
 	updateInputImagePreview();
 
-	document.getElementById('prompt-form').addEventListener('submit', async (event) => {
+	document.getElementById('prompt-form').addEventListener('submit', (event) => {
 		event.preventDefault();
-		if (!comfy) {
-			update_status('Not ready (no workflow loaded).');
-			return;
-		}
-		document.querySelector('.image').classList.add('generating');
-		try {
-			const promptElement = document.getElementById('prompt');
-			const prompt = promptElement.value;
-			promptElement.select();
-			update_status('Generating image for prompt: ' + prompt);
-			//console.log('PROMPT:', prompt);
-			const inputs = {};
-			if (prompt) {
-				inputs.text = prompt;
-			}
-			const denoiseElement = document.getElementById('denoise');
-			if (!denoiseElement.hidden && denoiseElement.value !== '') {
-				const denoise = parseFloat(denoiseElement.value);
-				if (isNaN(denoise)) {
-					throw new Error('Invalid denoise value: ' + denoiseElement.value);
-				}
-				inputs.denoise = denoise;
-			}
-			if (document.getElementById('randomize-seed').checked) {
-				inputs.seed = Math.floor(Math.random() * 4294967295);
-			}
-			const imageElement = document.getElementById('input-image');
-			if (!imageElement.hidden && imageElement.files.length > 0) {
-				inputs.image = imageElement.files[0];
-			}
-			if (IMAGE_SIZE) {
-				inputs.width = IMAGE_SIZE.length > 0 ? IMAGE_SIZE[0] : IMAGE_SIZE;
-				inputs.height = IMAGE_SIZE.length > 1 ? IMAGE_SIZE[1] : IMAGE_SIZE;
-			}
-			// console.log('INPUTS:', inputs);
-			const generatingName = modelName;
-			const data = await comfy.preparePrompt(inputs);
-			// console.log('DATA:', data);
-			const timeStart = performance.now();
-			const imageResults = await comfy.generateImage(data);
-			const duration = (performance.now() - timeStart) / 1000;
-			update_status(`Generated with ${generatingName}: ${imageResults.length} image(s) in ${duration.toFixed(3)} seconds.`);
-			if (generatedImageUrl) {
-				URL.revokeObjectURL(generatedImageUrl);
-				generatedImageUrl = null;
-			}
-			if (imageResults.length > 0) {
-				generatedImageUrl = await ComfyUI.imageUrl(imageResults[0]);
-			}
-			//console.log('IMG-URL:', generatedImageUrl);
-			document.getElementById('generated-image').src = generatedImageUrl ?? '';
-		} catch (error) {
-			update_status('Error generating image: ' + error);
-		} finally {
-			document.querySelector('.image').classList.remove('generating');
-		}
+		if (cameraStream && !cameraPaused && busy > 0) return;  // The camera generates again once the current generation completes
+		generate(true);
 	});
 
 	if (DEFAULT_PROMPT_FILE) {
